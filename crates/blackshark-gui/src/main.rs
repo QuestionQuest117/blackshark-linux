@@ -1,4 +1,5 @@
 mod audio_setup;
+mod autostart;
 mod pipewire;
 
 use std::collections::{HashMap, VecDeque};
@@ -8,12 +9,57 @@ use std::sync::{Arc, Mutex};
 use anyhow::Result;
 use blackshark_client::HeadsetProxy;
 use slint::{ComponentHandle, ModelRc, VecModel};
-use zbus::Connection;
+use zbus::{fdo::RequestNameFlags, Connection};
 
 /// Sliders emit every intermediate value while dragging; only send once they settle.
 const SLIDER_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(150);
 
 slint::include_modules!();
+
+const GUI_NAME: &str = "net.blackshark1.Gui";
+const GUI_PATH: &str = "/net/blackshark1/Gui";
+
+/// Lets a second blackshark-gui bring this one to the front instead of opening again.
+struct GuiInterface {
+    window: slint::Weak<MainWindow>,
+}
+
+#[zbus::interface(name = "net.blackshark1.Gui")]
+impl GuiInterface {
+    fn show(&self) {
+        let w = self.window.clone();
+        slint::invoke_from_event_loop(move || {
+            if let Some(win) = w.upgrade() {
+                // Wayland has no way to raise a window; mapping it again puts it on top.
+                let _ = win.hide();
+                let _ = win.show();
+                win.window().set_minimized(false);
+            }
+        })
+        .ok();
+    }
+}
+
+/// Claim the GUI's bus name. Returns false if another instance is running; it is shown.
+async fn claim_single_instance(conn: &Connection, window: &MainWindow) -> Result<bool> {
+    let window = window.as_weak();
+    conn.object_server()
+        .at(GUI_PATH, GuiInterface { window })
+        .await?;
+    match conn
+        .request_name_with_flags(GUI_NAME, RequestNameFlags::DO_NOT_QUEUE)
+        .await
+    {
+        Ok(_) => Ok(true),
+        Err(zbus::Error::NameTaken) => {
+            eprintln!("blackshark-gui: already running, showing that window");
+            conn.call_method(Some(GUI_NAME), GUI_PATH, Some(GUI_NAME), "Show", &())
+                .await?;
+            Ok(false)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
 
 async fn fetch_streams() -> Vec<SinkInputRow> {
     pipewire::list_sink_inputs()
@@ -136,6 +182,9 @@ async fn setup_sinks(mix: u8) -> Vec<u32> {
 async fn main() -> Result<()> {
     let conn = Connection::session().await?;
     let window = MainWindow::new()?;
+    if !claim_single_instance(&conn, &window).await? {
+        return Ok(());
+    }
     window.set_app_version(env!("CARGO_PKG_VERSION").into());
 
     // PipeWire state owned by the GUI process.
@@ -577,6 +626,20 @@ async fn main() -> Result<()> {
         });
     }
 
+    // Advanced tab: start the tray at login.
+    window.set_tray_autostart(autostart::is_enabled());
+    {
+        let window_weak = window.as_weak();
+        window.on_set_tray_autostart(move |enable| {
+            if let Err(e) = autostart::set_enabled(enable) {
+                eprintln!("blackshark-gui: tray autostart: {e:#}");
+            }
+            if let Some(win) = window_weak.upgrade() {
+                win.set_tray_autostart(autostart::is_enabled());
+            }
+        });
+    }
+
     // Advanced tab: daemon controls.
     {
         let window_weak = window.as_weak();
@@ -737,7 +800,13 @@ async fn main() -> Result<()> {
         });
     }
 
-    window.run()?;
+    // Not `run()`, which would also end when `GuiInterface::show` hides the window.
+    window.window().on_close_requested(|| {
+        let _ = slint::quit_event_loop();
+        slint::CloseRequestResponse::HideWindow
+    });
+    window.show()?;
+    slint::run_event_loop_until_quit()?;
 
     // Tear down PipeWire sinks when the window closes.
     let mods: Vec<u32> = modules.lock().unwrap().drain(..).collect();

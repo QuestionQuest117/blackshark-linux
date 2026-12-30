@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::Result;
 use blackshark_client::{HeadsetProxy, EQ_PRESET_NAMES};
 use ksni::{self, menu::*, Icon, Tray, TrayMethods};
-use zbus::Connection;
+use zbus::{fdo::RequestNameFlags, Connection};
 
 #[derive(Clone, Debug)]
 struct HeadsetState {
@@ -59,6 +59,34 @@ impl Tray for BlacksharkTray {
 
     fn title(&self) -> String {
         "BlackShark V3 Pro".into()
+    }
+
+    fn watcher_online(&self) {
+        eprintln!("blackshark-tray: system tray found, showing the icon");
+    }
+
+    fn watcher_offline(&self, _reason: ksni::OfflineReason) -> bool {
+        eprintln!("blackshark-tray: no system tray (yet), waiting for one");
+        true
+    }
+
+    /// Left click: open the GUI. It shows the running one if there is one.
+    fn activate(&mut self, _x: i32, _y: i32) {
+        self.rt.spawn(async {
+            // Installed next to the tray; ~/.local/bin is not always on PATH.
+            let gui = std::env::current_exe()
+                .map(|exe| exe.with_file_name("blackshark-gui"))
+                .ok()
+                .filter(|path| path.exists())
+                .unwrap_or_else(|| "blackshark-gui".into());
+            let result = tokio::process::Command::new(&gui)
+                .process_group(0)
+                .status()
+                .await;
+            if let Err(e) = result {
+                eprintln!("blackshark-tray: cannot start {}: {e}", gui.display());
+            }
+        });
     }
 
     fn tool_tip(&self) -> ksni::ToolTip {
@@ -362,6 +390,17 @@ async fn fetch_daemon_status() -> String {
 #[tokio::main]
 async fn main() -> Result<()> {
     let conn = Connection::session().await?;
+    // Only one icon, even if the tray is set to start at login in more than one place.
+    match conn
+        .request_name_with_flags("net.blackshark1.Tray", RequestNameFlags::DO_NOT_QUEUE)
+        .await
+    {
+        Err(zbus::Error::NameTaken) => {
+            eprintln!("blackshark-tray: already running");
+            return Ok(());
+        }
+        result => result?,
+    };
     let state = Arc::new(Mutex::new(HeadsetState::default()));
 
     // Load initial daemon status.
@@ -402,6 +441,8 @@ async fn main() -> Result<()> {
         conn: conn.clone(),
         rt: tokio::runtime::Handle::current(),
     }
+    // At login the tray may start before the panel does; wait for it instead of failing.
+    .assume_sni_available(true)
     .spawn()
     .await?;
 

@@ -549,6 +549,9 @@ component AdvancedTab inherits ScrollView {
     in property <string>                  outputs-rule-path;
 
     callback remove-outputs();
+    in-out property <bool>                tray-autostart;
+
+    callback set-tray-autostart(bool);
     callback teardown-sinks();
     callback rebuild-sinks();
     callback start-daemon();
@@ -590,6 +593,18 @@ component AdvancedTab inherits ScrollView {
         note:      outputs-note;
         rule-path: outputs-rule-path;
         remove => { remove-outputs(); }
+    }
+
+    GroupBox {
+        title: "System Tray";
+        HorizontalBox {
+            spacing: 8px;
+            Text { text: "Start the tray icon at login"; color: Palette.foreground; vertical-alignment: center; }
+            Switch {
+                checked <=> tray-autostart;
+                toggled => { set-tray-autostart(self.checked); }
+            }
+        }
     }
 
     GroupBox {
@@ -723,6 +738,7 @@ export component MainWindow inherits Window {
     in property <string>      outputs-note;
     in property <string>      outputs-rule;
     in property <string>      outputs-rule-path;
+    in-out property <bool>    tray-autostart;
 
     // Callbacks → Rust
     callback set-eq(int);
@@ -742,6 +758,7 @@ export component MainWindow inherits Window {
     callback toggle-pipewire(bool);
     callback install-outputs();
     callback remove-outputs();
+    callback set-tray-autostart(bool);
 
     HorizontalBox {
         padding: 0;
@@ -838,6 +855,8 @@ export component MainWindow inherits Window {
             outputs-note:     outputs-note;
             outputs-rule-path: outputs-rule-path;
             remove-outputs()  => { remove-outputs(); }
+            tray-autostart <=> tray-autostart;
+            set-tray-autostart(en) => { set-tray-autostart(en); }
             teardown-sinks()  => { teardown-sinks(); }
             rebuild-sinks()   => { rebuild-sinks(); }
             start-daemon()    => { start-daemon(); }
