@@ -361,12 +361,26 @@ impl Tray for BlacksharkTray {
 
         items.push(MenuItem::Standard(StandardItem {
             label: "Quit".into(),
-            activate: Box::new(|_| std::process::exit(0)),
+            activate: Box::new(|tray: &mut Self| {
+                let conn = tray.conn.clone();
+                tray.rt.spawn(async move {
+                    close_gui(&conn).await;
+                    std::process::exit(0);
+                });
+            }),
             ..Default::default()
         }));
 
         items
     }
+}
+
+/// Close the GUI if it is open. The daemon keeps running.
+async fn close_gui(conn: &Connection) {
+    let name = "net.blackshark1.Gui";
+    let quit = conn.call_method(Some(name), "/net/blackshark1/Gui", Some(name), "Quit", &());
+    // An error only means that it is not open.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), quit).await;
 }
 
 async fn fetch_daemon_status() -> String {
