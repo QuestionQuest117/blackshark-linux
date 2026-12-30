@@ -8,6 +8,7 @@ set -uo pipefail
 #   --purge   also delete ~/.config/blackshark (your saved settings)
 # ---------------------------------------------------------------------------
 
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PURGE=false
 [[ "${1:-}" == "--purge" ]] && PURGE=true
 
@@ -44,6 +45,16 @@ done
 for UDEV in /etc/udev/rules.d/70-blackshark.rules /etc/udev/rules.d/99-blackshark.rules; do
     [[ -e "$UDEV" ]] && need_sudo+=("$UDEV")
 done
+
+# Installed by the GUI on request; leave it if it was changed since.
+UDEV=/etc/udev/rules.d/91-blackshark-audio.rules
+if [[ -e "$UDEV" ]]; then
+    if [[ "$(<"$UDEV")" == "$(<"${REPO_DIR}/pkg/91-blackshark-audio.rules")" ]]; then
+        need_sudo+=("$UDEV")
+    else
+        echo "Kept $UDEV (it was changed)."
+    fi
+fi
 
 if (( ${#need_sudo[@]} )); then
     info "Removing system files (requires sudo)"
