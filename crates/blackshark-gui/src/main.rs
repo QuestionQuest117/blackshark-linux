@@ -1,3 +1,4 @@
+mod audio_setup;
 mod pipewire;
 
 use std::collections::{HashMap, VecDeque};
@@ -70,6 +71,36 @@ async fn daemon_status() -> String {
             .to_owned(),
         Err(_) => "unknown".to_owned(),
     }
+}
+
+const REPLUG_NOTE: &str = "Unplug the dongle and plug it back in to apply this.";
+
+/// Show whether the Game and Chat outputs can be set up. `message` replaces the note, which
+/// otherwise stays until the state changes.
+fn show_outputs_setup(
+    setup: audio_setup::Setup,
+    message: Option<String>,
+    window_weak: &slint::Weak<MainWindow>,
+) {
+    use audio_setup::Setup;
+    let w = window_weak.clone();
+    slint::invoke_from_event_loop(move || {
+        let Some(win) = w.upgrade() else { return };
+        let (state, replug) = match setup {
+            Setup::None(_) => (OutputsSetup::None, false),
+            Setup::Offer => (OutputsSetup::Offer, false),
+            Setup::Installed { replug } => (OutputsSetup::Installed, replug),
+        };
+        if let Some(message) = message {
+            win.set_outputs_note(message.into());
+        } else if replug {
+            win.set_outputs_note(REPLUG_NOTE.into());
+        } else if win.get_outputs_setup() != state || win.get_outputs_note() == REPLUG_NOTE {
+            win.set_outputs_note("".into());
+        }
+        win.set_outputs_setup(state);
+    })
+    .ok();
 }
 
 /// Create null sinks and loopbacks; returns the list of module IDs created.
@@ -154,6 +185,71 @@ async fn main() -> Result<()> {
                 .ok();
             }
         });
+    }
+
+    // Watch for a dongle whose Game and Chat outputs are not set up.
+    window.set_outputs_rule(audio_setup::RULE.trim_end().into());
+    window.set_outputs_rule_path(audio_setup::RULE_PATH.into());
+    let outputs_busy = Arc::new(tokio::sync::Mutex::new(()));
+    {
+        let window_weak = window.as_weak();
+        let outputs_busy = outputs_busy.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
+            let mut last = None;
+            loop {
+                interval.tick().await;
+                let _guard = outputs_busy.lock().await;
+                let setup = audio_setup::detect().await;
+                if last != Some(setup) {
+                    eprintln!("blackshark-gui: game/chat outputs: {setup:?}");
+                    show_outputs_setup(setup, None, &window_weak);
+                    last = Some(setup);
+                }
+            }
+        });
+    }
+
+    for install in [true, false] {
+        let window_weak = window.as_weak();
+        let outputs_busy = outputs_busy.clone();
+        let run = move || {
+            let window_weak = window_weak.clone();
+            let outputs_busy = outputs_busy.clone();
+            if let Some(win) = window_weak.upgrade() {
+                win.set_outputs_busy(true);
+                win.set_outputs_note("".into());
+            }
+            tokio::spawn(async move {
+                let _guard = outputs_busy.lock().await;
+                let result = if install {
+                    audio_setup::install().await
+                } else {
+                    audio_setup::remove().await
+                };
+                let message = match result {
+                    Ok(()) if install => format!("Done. {REPLUG_NOTE}"),
+                    Ok(()) => format!("Removed. {REPLUG_NOTE}"),
+                    Err(e) => {
+                        eprintln!("blackshark-gui: game/chat outputs: {e:#}");
+                        format!("Not done: {e:#}")
+                    }
+                };
+                show_outputs_setup(audio_setup::detect().await, Some(message), &window_weak);
+                let w = window_weak.clone();
+                slint::invoke_from_event_loop(move || {
+                    if let Some(win) = w.upgrade() {
+                        win.set_outputs_busy(false);
+                    }
+                })
+                .ok();
+            });
+        };
+        if install {
+            window.on_install_outputs(run);
+        } else {
+            window.on_remove_outputs(run);
+        }
     }
 
     // Tail daemon logs in the background.

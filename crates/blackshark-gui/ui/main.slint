@@ -17,6 +17,9 @@ export struct RouteRule {
     route: string,
 }
 
+/// Whether the headset's separate Game and Chat outputs can be set up or undone.
+export enum OutputsSetup { none, offer, installed }
+
 // ---------------------------------------------------------------------------
 // Sidebar tab button
 // ---------------------------------------------------------------------------
@@ -48,6 +51,83 @@ component TabButton inherits Rectangle {
 }
 
 // ---------------------------------------------------------------------------
+// Game and Chat outputs: offer to set them up, or undo it
+// ---------------------------------------------------------------------------
+
+component OutputsBox inherits GroupBox {
+    in property <OutputsSetup> setup;
+    in property <bool>         busy;
+    in property <string>       note;
+    in property <string>       rule;
+    in property <string>       rule-path;
+
+    callback install();
+    callback remove();
+
+    property <bool> confirming;
+
+    title: "Game and Chat Outputs";
+    VerticalBox {
+        spacing: 8px;
+        if setup != OutputsSetup.none: Text {
+            text: setup == OutputsSetup.offer
+                ? "The headset has separate Game and Chat outputs, but your system only shows one. This can be set up with a udev rule."
+                : "The Game and Chat outputs were set up by this app.";
+            color: Palette.foreground;
+            font-size: 11px;
+            wrap: word-wrap;
+        }
+        if confirming && setup != OutputsSetup.none: Text {
+            text: (setup == OutputsSetup.offer ? "This creates " : "This removes ") + rule-path
+                + (setup == OutputsSetup.offer ? " with this content:" : " and nothing else.");
+            color: Palette.foreground;
+            font-size: 11px;
+            wrap: word-wrap;
+        }
+        if confirming && setup == OutputsSetup.offer: Text {
+            text: rule;
+            color: Palette.foreground;
+            font-family: "monospace";
+            font-size: 11px;
+            wrap: word-wrap;
+        }
+        if confirming && setup != OutputsSetup.none: Text {
+            text: "You will be asked for the administrator password.";
+            color: Palette.foreground;
+            font-size: 11px;
+            wrap: word-wrap;
+        }
+        if setup != OutputsSetup.none: HorizontalBox {
+            spacing: 8px;
+            alignment: start;
+            Button {
+                text: (setup == OutputsSetup.offer ? "Set up" : "Undo") + (confirming ? "" : "…");
+                primary: confirming;
+                enabled: !busy;
+                clicked => {
+                    if (!confirming) {
+                        confirming = true;
+                    } else {
+                        confirming = false;
+                        if (setup == OutputsSetup.offer) { install(); } else { remove(); }
+                    }
+                }
+            }
+            if confirming: Button {
+                text: "Cancel";
+                clicked => { confirming = false; }
+            }
+        }
+        if note != "": Text {
+            text: note;
+            color: Palette.accent-background;
+            font-weight: 700;
+            wrap: word-wrap;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Device tab
 // ---------------------------------------------------------------------------
 
@@ -58,15 +138,33 @@ component DeviceTab inherits ScrollView {
     in-out property <bool>   anc-enabled;
     in property <int>        anc-level;
     in property <int>        power-savings;
+    in property <OutputsSetup> outputs-setup;
+    in property <bool>       outputs-busy;
+    in property <string>     outputs-note;
+    in property <string>     outputs-rule;
+    in property <string>     outputs-rule-path;
 
     callback set-anc(bool, int);
     callback set-power-savings(int);
+    callback install-outputs();
+    callback remove-outputs();
 
     VerticalBox {
     width: parent.viewport-width;
     padding: 24px;
     spacing: 16px;
     alignment: start;
+
+    // Only while there is something to do; the undo is in the Advanced tab.
+    if outputs-setup == OutputsSetup.offer || outputs-note != "": OutputsBox {
+        setup:     outputs-setup;
+        busy:      outputs-busy;
+        note:      outputs-note;
+        rule:      outputs-rule;
+        rule-path: outputs-rule-path;
+        install => { install-outputs(); }
+        remove  => { remove-outputs(); }
+    }
 
     // Connection + battery
     GroupBox {
@@ -445,7 +543,12 @@ component AdvancedTab inherits ScrollView {
     in property <[LogLine]>               log-lines;
     in-out property <bool>                pipewire-enabled;
     in property <string>                  app-version;
+    in property <OutputsSetup>            outputs-setup;
+    in property <bool>                    outputs-busy;
+    in property <string>                  outputs-note;
+    in property <string>                  outputs-rule-path;
 
+    callback remove-outputs();
     callback teardown-sinks();
     callback rebuild-sinks();
     callback start-daemon();
@@ -478,6 +581,15 @@ component AdvancedTab inherits ScrollView {
                 }
             }
         }
+    }
+
+    if outputs-setup == OutputsSetup.installed
+        || (outputs-setup == OutputsSetup.none && outputs-note != ""): OutputsBox {
+        setup:     outputs-setup;
+        busy:      outputs-busy;
+        note:      outputs-note;
+        rule-path: outputs-rule-path;
+        remove => { remove-outputs(); }
     }
 
     GroupBox {
@@ -606,6 +718,11 @@ export component MainWindow inherits Window {
     in property <[LogLine]>   log-lines;
     in-out property <bool>    pipewire-enabled;
     in property <string>      app-version;
+    in property <OutputsSetup> outputs-setup;
+    in property <bool>        outputs-busy;
+    in property <string>      outputs-note;
+    in property <string>      outputs-rule;
+    in property <string>      outputs-rule-path;
 
     // Callbacks → Rust
     callback set-eq(int);
@@ -623,6 +740,8 @@ export component MainWindow inherits Window {
     callback stop-daemon();
     callback restart-daemon();
     callback toggle-pipewire(bool);
+    callback install-outputs();
+    callback remove-outputs();
 
     HorizontalBox {
         padding: 0;
@@ -671,6 +790,13 @@ export component MainWindow inherits Window {
             anc-enabled <=> anc-enabled;
             anc-level:     anc-level;
             power-savings: power-savings;
+            outputs-setup: outputs-setup;
+            outputs-busy:  outputs-busy;
+            outputs-note:  outputs-note;
+            outputs-rule:  outputs-rule;
+            outputs-rule-path: outputs-rule-path;
+            install-outputs() => { install-outputs(); }
+            remove-outputs()  => { remove-outputs(); }
             set-anc(e, l)    => { set-anc(e, l); }
             set-power-savings(m) => { set-power-savings(m); }
             horizontal-stretch: 1;
@@ -707,6 +833,11 @@ export component MainWindow inherits Window {
             log-lines:        log-lines;
             pipewire-enabled <=> pipewire-enabled;
             app-version:      app-version;
+            outputs-setup:    outputs-setup;
+            outputs-busy:     outputs-busy;
+            outputs-note:     outputs-note;
+            outputs-rule-path: outputs-rule-path;
+            remove-outputs()  => { remove-outputs(); }
             teardown-sinks()  => { teardown-sinks(); }
             rebuild-sinks()   => { rebuild-sinks(); }
             start-daemon()    => { start-daemon(); }

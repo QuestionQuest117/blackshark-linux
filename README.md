@@ -115,6 +115,14 @@ systemctl --user stop blacksharkd
 RUST_LOG=blacksharkd=debug,blackshark_device=debug blacksharkd
 ```
 
+### Only one audio output
+
+The V3 Pro has separate Game and Chat outputs, but PipeWire may show only one. If so, the GUI's Device tab
+offers to set them up: after you confirm, it asks for the administrator password and creates
+`/etc/udev/rules.d/91-blackshark-audio.rules`. Replug the dongle and two outputs ending in `stereo-game` and
+`stereo-chat` appear. To undo it, use the Advanced tab or `./uninstall.sh`. Rules or audio profiles you set up
+yourself are left alone.
+
 ## How it works
 
 ```
