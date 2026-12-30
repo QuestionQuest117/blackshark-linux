@@ -78,7 +78,7 @@ const REPLUG_NOTE: &str = "Unplug the dongle and plug it back in to apply this."
 /// Show whether the Game and Chat outputs can be set up. `message` replaces the note, which
 /// otherwise stays until the state changes.
 fn show_outputs_setup(
-    setup: audio_setup::Setup,
+    outputs: audio_setup::Outputs,
     message: Option<String>,
     window_weak: &slint::Weak<MainWindow>,
 ) {
@@ -86,7 +86,8 @@ fn show_outputs_setup(
     let w = window_weak.clone();
     slint::invoke_from_event_loop(move || {
         let Some(win) = w.upgrade() else { return };
-        let (state, replug) = match setup {
+        win.set_outputs_active(outputs.active);
+        let (state, replug) = match outputs.setup {
             Setup::None(_) => (OutputsSetup::None, false),
             Setup::Offer => (OutputsSetup::Offer, false),
             Setup::Installed { replug } => (OutputsSetup::Installed, replug),
@@ -199,11 +200,11 @@ async fn main() -> Result<()> {
             loop {
                 interval.tick().await;
                 let _guard = outputs_busy.lock().await;
-                let setup = audio_setup::detect().await;
-                if last != Some(setup) {
-                    eprintln!("blackshark-gui: game/chat outputs: {setup:?}");
-                    show_outputs_setup(setup, None, &window_weak);
-                    last = Some(setup);
+                let outputs = audio_setup::detect().await;
+                if last != Some(outputs) {
+                    eprintln!("blackshark-gui: game/chat outputs: {outputs:?}");
+                    show_outputs_setup(outputs, None, &window_weak);
+                    last = Some(outputs);
                 }
             }
         });

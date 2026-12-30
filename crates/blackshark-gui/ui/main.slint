@@ -128,6 +128,90 @@ component OutputsBox inherits GroupBox {
 }
 
 // ---------------------------------------------------------------------------
+// PipeWire routing switch, collapsed because the real outputs mostly replace it
+// ---------------------------------------------------------------------------
+
+component PipewireRoutingBox inherits GroupBox {
+    in property <bool>     outputs-active;
+    in-out property <bool> pipewire-enabled;
+
+    callback toggle-pipewire(bool);
+
+    property <bool> expanded: pipewire-enabled;
+    property <bool> confirming;
+
+    title: "PipeWire Routing (Experimental)";
+    VerticalBox {
+        spacing: 12px;
+        HorizontalBox {
+            padding: 0;
+            spacing: 8px;
+            Text {
+                text: pipewire-enabled ? "On"
+                    : outputs-active ? "Off. Not needed: the headset's own Game and Chat outputs are working."
+                    : "Off. An older alternative to the headset's own Game and Chat outputs.";
+                color: Palette.foreground;
+                font-size: 11px;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                wrap: word-wrap;
+            }
+            Button {
+                text: expanded ? "Hide" : "Show";
+                clicked => { expanded = !expanded; confirming = false; }
+            }
+        }
+        if expanded: Text {
+            text: "Creates virtual game and chat sinks and routes app audio between them, with a mix slider, while this app is open. The headset's own Game and Chat outputs mostly replace it: they work without this app, and with the balance wheel on the headset. Use this only if your system can't show both. May cause audio issues — disable if things go wrong.";
+            color: Palette.foreground;
+            font-size: 11px;
+            wrap: word-wrap;
+        }
+        if expanded: HorizontalBox {
+            padding: 0;
+            spacing: 8px;
+            Text { text: "Enable"; color: Palette.foreground; vertical-alignment: center; }
+            Switch {
+                enabled: !confirming;
+                checked <=> pipewire-enabled;
+                toggled => {
+                    if (self.checked && outputs-active) {
+                        self.checked = false;
+                        confirming = true;
+                    } else {
+                        toggle-pipewire(self.checked);
+                    }
+                }
+            }
+        }
+        if expanded && confirming: Text {
+            text: "The headset's own Game and Chat outputs are already working. If you turn this on too, both virtual sinks play through the Game output, so the balance wheel can't separate them.";
+            color: Palette.accent-background;
+            font-weight: 700;
+            wrap: word-wrap;
+        }
+        if expanded && confirming: HorizontalBox {
+            padding: 0;
+            spacing: 8px;
+            alignment: start;
+            Button {
+                text: "Cancel";
+                primary: true;
+                clicked => { confirming = false; }
+            }
+            Button {
+                text: "Turn on anyway";
+                clicked => {
+                    confirming = false;
+                    pipewire-enabled = true;
+                    toggle-pipewire(true);
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Device tab
 // ---------------------------------------------------------------------------
 
@@ -521,6 +605,7 @@ component AdvancedTab inherits ScrollView {
     in-out property <bool>                pipewire-enabled;
     in property <string>                  app-version;
     in property <OutputsSetup>            outputs-setup;
+    in property <bool>                    outputs-active;
     in property <bool>                    outputs-busy;
     in property <string>                  outputs-note;
     in property <string>                  outputs-rule-path;
@@ -539,25 +624,10 @@ component AdvancedTab inherits ScrollView {
     spacing: 16px;
     alignment: start;
 
-    GroupBox {
-        title: "PipeWire Routing (Experimental)";
-        VerticalBox {
-            spacing: 12px;
-            Text {
-                text: "Creates virtual game and chat sinks and routes app audio between them. May cause audio issues — disable if things go wrong.";
-                color: Palette.foreground;
-                font-size: 11px;
-                wrap: word-wrap;
-            }
-            HorizontalBox {
-                spacing: 8px;
-                Text { text: "Enable"; color: Palette.foreground; vertical-alignment: center; }
-                Switch {
-                    checked <=> pipewire-enabled;
-                    toggled => { toggle-pipewire(self.checked); }
-                }
-            }
-        }
+    PipewireRoutingBox {
+        outputs-active:   outputs-active;
+        pipewire-enabled <=> pipewire-enabled;
+        toggle-pipewire(en) => { toggle-pipewire(en); }
     }
 
     if outputs-setup == OutputsSetup.installed
@@ -695,6 +765,7 @@ export component MainWindow inherits Window {
     in-out property <bool>    pipewire-enabled;
     in property <string>      app-version;
     in property <OutputsSetup> outputs-setup;
+    in property <bool>        outputs-active;
     in property <bool>        outputs-busy;
     in property <string>      outputs-note;
     in property <string>      outputs-rule;
@@ -807,6 +878,7 @@ export component MainWindow inherits Window {
             pipewire-enabled <=> pipewire-enabled;
             app-version:      app-version;
             outputs-setup:    outputs-setup;
+            outputs-active:   outputs-active;
             outputs-busy:     outputs-busy;
             outputs-note:     outputs-note;
             outputs-rule-path: outputs-rule-path;
