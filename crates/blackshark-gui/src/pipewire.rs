@@ -190,7 +190,7 @@ pub async fn cleanup_stale_sinks() {
     }
 }
 
-/// Find the real ALSA sink name for the BlackShark headset.
+/// Find the real ALSA sink name for the BlackShark headset (Game, if it has separate outputs).
 pub async fn find_headset_sink() -> Option<String> {
     let output = Command::new("pactl")
         .args(["list", "sinks", "short"])
@@ -199,14 +199,19 @@ pub async fn find_headset_sink() -> Option<String> {
         .ok()?;
 
     let stdout = String::from_utf8(output.stdout).ok()?;
-    for line in stdout.lines() {
-        let lower = line.to_lowercase();
-        if lower.contains("blackshark") {
-            let name = line.split_whitespace().nth(1)?;
-            return Some(name.to_owned());
-        }
-    }
-    None
+    pick_headset_sink(&stdout).map(str::to_owned)
+}
+
+fn pick_headset_sink(sinks: &str) -> Option<&str> {
+    let names = || {
+        sinks
+            .lines()
+            .filter_map(|line| line.split_whitespace().nth(1))
+            .filter(|name| name.to_lowercase().contains("blackshark"))
+    };
+    names()
+        .find(|name| name.ends_with("stereo-game"))
+        .or_else(|| names().next())
 }
 
 /// Unload a pactl module by ID.
@@ -236,5 +241,24 @@ pub async fn apply_mix_volumes(mix: u8) {
             .args(["set-sink-volume", sink, &format!("{pct}%")])
             .status()
             .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pick_headset_sink;
+
+    #[test]
+    fn game_output_is_preferred() {
+        let usb = "alsa_output.usb-Razer_BlackShark_V3_Pro-00";
+        let sinks = |a, b| format!("50\talsa_output.pci\tx\n51\t{usb}.{a}\tx\n52\t{usb}.{b}\tx\n");
+        let name = |s: &str| pick_headset_sink(s).map(str::to_owned);
+        let game = Some(format!("{usb}.stereo-game"));
+        assert_eq!(name(&sinks("stereo-chat", "stereo-game")), game);
+        assert_eq!(
+            name(&sinks("analog-stereo", "other")),
+            Some(format!("{usb}.analog-stereo"))
+        );
+        assert_eq!(name("50\talsa_output.pci\tx\n"), None);
     }
 }
