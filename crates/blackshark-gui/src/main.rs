@@ -19,7 +19,8 @@ slint::include_modules!();
 const GUI_NAME: &str = "net.blackshark1.Gui";
 const GUI_PATH: &str = "/net/blackshark1/Gui";
 
-/// Lets a second blackshark-gui bring this one to the front instead of opening again.
+/// Lets a second blackshark-gui bring this one to the front instead of opening again, and
+/// the tray close it.
 struct GuiInterface {
     window: slint::Weak<MainWindow>,
 }
@@ -37,6 +38,12 @@ impl GuiInterface {
             }
         })
         .ok();
+    }
+
+    /// Close as if the window was closed, so the PipeWire sinks are removed.
+    fn quit(&self) {
+        eprintln!("blackshark-gui: closing, the tray was quit");
+        let _ = slint::quit_event_loop();
     }
 }
 
