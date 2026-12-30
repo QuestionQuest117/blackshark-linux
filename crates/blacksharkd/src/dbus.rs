@@ -2,7 +2,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use zbus::interface;
 
 use crate::config::Config;
-use crate::hid_actor::{BatteryState, HidCommand};
+use crate::hid_actor::{BatteryState, HidCommand, SetOutcome};
 use crate::state::SharedState;
 
 pub struct HeadsetInterface {
@@ -39,9 +39,22 @@ impl HeadsetInterface {
             .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))
     }
 
-    /// Update one field in the config and trigger a debounced save + apply.
-    fn update_config<F: FnOnce(&mut Config)>(&self, f: F) {
+    /// Update one field in the config and trigger a debounced save. A held setting is
+    /// saved too, but reported as an error: the headset does not have it yet.
+    fn update_config<F: FnOnce(&mut Config)>(
+        &self,
+        outcome: SetOutcome,
+        f: F,
+    ) -> zbus::fdo::Result<()> {
         self.config_tx.send_modify(f);
+        match outcome {
+            SetOutcome::Applied => Ok(()),
+            SetOutcome::Held => Err(zbus::fdo::Error::Failed(
+                "headset link is down or still settling; the setting is saved and will be \
+                 applied once the link is stable"
+                    .into(),
+            )),
+        }
     }
 }
 
@@ -53,10 +66,10 @@ impl HeadsetInterface {
             return Err(zbus::fdo::Error::InvalidArgs("level must be 0–15".into()));
         }
         let (tx, rx) = oneshot::channel();
-        self.send_cmd(HidCommand::SetSidetone { level, reply: tx }, rx)
+        let outcome = self
+            .send_cmd(HidCommand::SetSidetone { level, reply: tx }, rx)
             .await?;
-        self.update_config(|c| c.sidetone = level);
-        Ok(())
+        self.update_config(outcome, |c| c.sidetone = level)
     }
 
     /// Set Active Noise Cancellation. level = 1–4.
@@ -65,20 +78,20 @@ impl HeadsetInterface {
             return Err(zbus::fdo::Error::InvalidArgs("level must be 1–4".into()));
         }
         let (tx, rx) = oneshot::channel();
-        self.send_cmd(
-            HidCommand::SetAnc {
-                enabled,
-                level,
-                reply: tx,
-            },
-            rx,
-        )
-        .await?;
-        self.update_config(|c| {
+        let outcome = self
+            .send_cmd(
+                HidCommand::SetAnc {
+                    enabled,
+                    level,
+                    reply: tx,
+                },
+                rx,
+            )
+            .await?;
+        self.update_config(outcome, |c| {
             c.anc_enabled = enabled;
             c.anc_level = level;
-        });
-        Ok(())
+        })
     }
 
     /// Set EQ preset (0–8). Preset 0 = flat.
@@ -87,10 +100,10 @@ impl HeadsetInterface {
             return Err(zbus::fdo::Error::InvalidArgs("preset must be 0–8".into()));
         }
         let (tx, rx) = oneshot::channel();
-        self.send_cmd(HidCommand::SetEq { preset, reply: tx }, rx)
+        let outcome = self
+            .send_cmd(HidCommand::SetEq { preset, reply: tx }, rx)
             .await?;
-        self.update_config(|c| c.eq_preset = preset);
-        Ok(())
+        self.update_config(outcome, |c| c.eq_preset = preset)
     }
 
     /// Set power savings timeout. minutes = 0 (off), 15, 30, 45, or 60.
@@ -101,10 +114,10 @@ impl HeadsetInterface {
             ));
         }
         let (tx, rx) = oneshot::channel();
-        self.send_cmd(HidCommand::SetPowerSavings { minutes, reply: tx }, rx)
+        let outcome = self
+            .send_cmd(HidCommand::SetPowerSavings { minutes, reply: tx }, rx)
             .await?;
-        self.update_config(|c| c.power_savings_minutes = minutes);
-        Ok(())
+        self.update_config(outcome, |c| c.power_savings_minutes = minutes)
     }
 
     /// Returns (percentage, charging).
@@ -122,7 +135,7 @@ impl HeadsetInterface {
         self.state_rx.borrow().connected
     }
 
-    /// Cached battery percentage (updated every 5 minutes or on explicit GetBattery call).
+    /// Cached battery percentage (updated by every link check and explicit GetBattery call).
     #[zbus(property)]
     async fn battery_percentage(&self) -> u8 {
         self.state_rx.borrow().battery_pct

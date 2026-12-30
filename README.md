@@ -65,7 +65,9 @@ journalctl --user -u blacksharkd -f
 | `cannot open dongle: ... no HID interface 5` | Different interface layout on your firmware. Please open an issue. |
 | `waiting for headset ...` | Dongle is fine but the headset isn't answering. See below. |
 | `dongle itself is not responding` | The dongle is ignoring commands, usually because of a missing USB quirk. See [below](#dongle-ignores-commands-but-audio-works). |
-| `headset connected` | Working. |
+| `headset connected` | Working. Settings are restored once the link has been stable for a few seconds. |
+| `config restored to the headset` | The settings were sent and read back (EQ can't be read back, only acknowledged). |
+| `headset disconnected: ... holding settings` | The link dropped. Nothing is written until it is stable again; changes made meanwhile are applied then. |
 
 If it's stuck on "waiting for headset", first rule out the [USB quirk](#dongle-ignores-commands-but-audio-works).
 Otherwise the dongle isn't linked to the headset (audio can still play,

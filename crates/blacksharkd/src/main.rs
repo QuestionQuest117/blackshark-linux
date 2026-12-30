@@ -62,7 +62,7 @@ async fn main() -> Result<()> {
     // Spawn HID actor. Pass initial config so it can restore on first connect.
     hid_actor::spawn(cmd_rx, state_tx.clone(), initial_config);
 
-    // Periodic tick → drives reconnect attempts and battery polling.
+    // Periodic tick → drives reconnect attempts and link checks.
     let tick_tx = cmd_tx.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(TICK_INTERVAL);
@@ -74,8 +74,8 @@ async fn main() -> Result<()> {
         }
     });
 
-    // Debounced config writer + apply-to-device task.
-    let apply_tx = cmd_tx.clone();
+    // Debounced config writer; has the actor check that the device took the change.
+    let verify_tx = cmd_tx.clone();
     tokio::spawn(async move {
         loop {
             if config_rx.changed().await.is_err() {
@@ -95,9 +95,7 @@ async fn main() -> Result<()> {
             } else {
                 info!("config saved");
             }
-            let _ = apply_tx
-                .send(hid_actor::HidCommand::ApplyConfig { config: cfg })
-                .await;
+            let _ = verify_tx.send(hid_actor::HidCommand::VerifyConfig).await;
         }
     });
 

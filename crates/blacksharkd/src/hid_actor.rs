@@ -1,11 +1,11 @@
+use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use hidapi::HidDevice;
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
 
-use blackshark_device as device;
+use blackshark_device::{self as device, HidIo};
 use blackshark_protocol::{cmd, Report};
 
 use crate::config::Config;
@@ -20,10 +20,19 @@ pub struct BatteryState {
     pub charging: bool,
 }
 
+/// What happened to a setting the device did not reject.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetOutcome {
+    Applied,
+    /// The link was down or not stable yet: nothing (more) was written. The value is
+    /// kept and sent with the restore once the link is stable.
+    Held,
+}
+
 pub enum HidCommand {
     SetSidetone {
         level: u8,
-        reply: oneshot::Sender<Result<()>>,
+        reply: oneshot::Sender<Result<SetOutcome>>,
     },
     GetBattery {
         reply: oneshot::Sender<Result<BatteryState>>,
@@ -31,18 +40,18 @@ pub enum HidCommand {
     SetAnc {
         enabled: bool,
         level: u8,
-        reply: oneshot::Sender<Result<()>>,
+        reply: oneshot::Sender<Result<SetOutcome>>,
     },
     SetPowerSavings {
         minutes: u8,
-        reply: oneshot::Sender<Result<()>>,
+        reply: oneshot::Sender<Result<SetOutcome>>,
     },
     SetEq {
         preset: u8,
-        reply: oneshot::Sender<Result<()>>,
+        reply: oneshot::Sender<Result<SetOutcome>>,
     },
-    /// Sent when config changes — restores all settings to the device.
-    ApplyConfig { config: Config },
+    /// Sent after a config change was saved — reads the settings back to check they took.
+    VerifyConfig,
     /// Periodic wakeup sent by a tokio timer — drives reconnect + battery poll.
     Tick,
 }
@@ -51,184 +60,109 @@ pub enum HidCommand {
 // Actor entry point
 // ---------------------------------------------------------------------------
 
-const BATTERY_POLL_INTERVAL: Duration = Duration::from_secs(5 * 60);
+/// How often to check a stable link (battery read). This bounds how long `Connected`
+/// can be wrong after a dropout that no setting change ran into.
+const LINK_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Longest pause between checks of a dongle that does not answer at all.
+const SILENT_BACKOFF_MAX: Duration = Duration::from_secs(60);
 
 /// After the RF link comes up the headset ACKs Set commands but throws them
 /// away for the first few seconds (measured on the V3 Pro Xbox: a restore sent
 /// 37 ms after "headset connected" reads back as untouched, the same writes
-/// 20 s later stick). So the post-connect restore is deferred, then verified
-/// against the device read-back and retried when it did not take.
+/// 20 s later stick). So settings are only written once the link has answered
+/// every check for this long; the restore is then verified against the device
+/// read-back and retried when it did not take.
 const RESTORE_SETTLE: Duration = Duration::from_secs(6);
 const RESTORE_RETRY: Duration = Duration::from_secs(4);
 const RESTORE_ATTEMPTS: u8 = 3;
+
+type OpenFn = Box<dyn FnMut() -> Result<Box<dyn HidIo>>>;
 
 /// Spawn the HID actor on a dedicated OS thread.
 ///
 /// `HidDevice` is not `Send`, so all HID I/O stays on this thread.
 /// Communication with async callers is via the mpsc channel + oneshot replies.
 pub fn spawn(
-    rx: mpsc::Receiver<HidCommand>,
+    mut rx: mpsc::Receiver<HidCommand>,
     state_tx: watch::Sender<SharedState>,
     initial_config: Config,
 ) {
     std::thread::Builder::new()
         .name("hid-actor".into())
-        .spawn(move || run(rx, state_tx, initial_config))
+        .spawn(move || {
+            let open = Box::new(|| Ok(Box::new(device::open()?) as Box<dyn HidIo>));
+            let mut actor = Actor::new(open, state_tx, initial_config);
+            while let Some(cmd) = rx.blocking_recv() {
+                actor.handle(cmd, Instant::now());
+            }
+        })
         .expect("failed to spawn hid-actor thread");
 }
 
-fn run(
-    mut rx: mpsc::Receiver<HidCommand>,
-    state_tx: watch::Sender<SharedState>,
-    // Latest known config, kept current by ApplyConfig so a reconnect restores
-    // what the user last chose rather than what was on disk at daemon start.
-    mut config: Config,
-) {
-    let mut open_err_logged = false;
-    let mut dev: Option<HidDevice> = try_open(&mut open_err_logged);
-    let mut next_battery_poll = Instant::now(); // poll immediately on first tick
-    let mut device_ready = false; // true after first successful battery poll
-    let mut rf_wait_count: u32 = 0;
-    // Post-connect restore is deferred until the link has settled; see RESTORE_SETTLE.
-    let mut restore_at: Option<Instant> = None;
-    let mut restore_left: u8 = RESTORE_ATTEMPTS;
+/// The wireless link as seen through battery reads. Settings are only written in `Stable`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Link {
+    Down,
+    /// Answering again, but not for long enough to trust it with writes.
+    Settling {
+        since: Instant,
+    },
+    Stable,
+}
 
-    while let Some(cmd) = rx.blocking_recv() {
+struct Actor {
+    open: OpenFn,
+    open_err_logged: bool,
+    dev: Option<Box<dyn HidIo>>,
+    state_tx: watch::Sender<SharedState>,
+    /// What the user last chose, including settings held while the link was down.
+    config: Config,
+    link: Link,
+    /// Time of the command being handled.
+    now: Instant,
+    next_check: Instant,
+    /// Failed checks since the link was last up.
+    misses: u32,
+    restore_at: Option<Instant>,
+    restore_left: u8,
+    /// The headset may hold a half-written EQ or miss a held change, so the next restore
+    /// must send the preset even if it is 0 (normally left alone).
+    eq_pending: bool,
+}
+
+impl Actor {
+    fn new(open: OpenFn, state_tx: watch::Sender<SharedState>, config: Config) -> Self {
+        let now = Instant::now();
+        Self {
+            open,
+            open_err_logged: false,
+            dev: None,
+            state_tx,
+            config,
+            link: Link::Down,
+            now,
+            next_check: now,
+            misses: 0,
+            restore_at: None,
+            restore_left: 0,
+            eq_pending: false,
+        }
+    }
+
+    fn handle(&mut self, cmd: HidCommand, now: Instant) {
+        self.now = now;
         match cmd {
-            HidCommand::Tick => {
-                // Deferred post-connect restore: once the link has settled, apply
-                // the config, verify it against the device and retry what did not
-                // stick (the headset ignores everything written too early).
-                if let Some(at) = restore_at {
-                    if Instant::now() >= at {
-                        restore_at = None;
-                        if let Some(d) = &dev {
-                            restore_config(d, &config);
-                            let matched = sync_from_device(d, &config, &state_tx);
-                            if matched {
-                                info!("config restored to the headset");
-                            } else if restore_left > 1 {
-                                restore_left -= 1;
-                                restore_at = Some(Instant::now() + RESTORE_RETRY);
-                                warn!(
-                                    attempts_left = restore_left,
-                                    "config did not take on the headset; retrying"
-                                );
-                            } else {
-                                warn!(
-                                    "could not confirm the config on the device after {RESTORE_ATTEMPTS} attempts"
-                                );
-                            }
-                        }
-                    }
-                }
-                if dev.is_none() {
-                    if let Some(d) = try_open(&mut open_err_logged) {
-                        dev = Some(d);
-                        device_ready = false;
-                        // Re-armed once the headset answers.
-                        restore_at = None;
-                        // Probe the new handle now; the old schedule may be minutes away
-                        // when the handle was dropped by a failed Set* (e.g. after a replug).
-                        next_battery_poll = Instant::now();
-                    }
-                }
-                if Instant::now() >= next_battery_poll {
-                    if let Some(d) = &dev {
-                        match query_battery(d) {
-                            Ok(b) => {
-                                next_battery_poll = Instant::now() + BATTERY_POLL_INTERVAL;
-                                debug!(
-                                    percentage = b.percentage,
-                                    charging = b.charging,
-                                    "battery poll"
-                                );
-                                if !device_ready {
-                                    // First successful battery poll = wireless link established.
-                                    device_ready = true;
-                                    rf_wait_count = 0;
-                                    let firmware = query_firmware(d)
-                                        .inspect_err(|e| {
-                                            warn!("firmware version read failed: {e:#}")
-                                        })
-                                        .unwrap_or_default();
-                                    info!(percentage = b.percentage, firmware, "headset connected");
-                                    state_tx.send_modify(|s| {
-                                        s.connected = true;
-                                        s.battery_pct = b.percentage;
-                                        s.charging = b.charging;
-                                        s.firmware_version = firmware;
-                                    });
-                                    // Not now: the headset drops writes for a few
-                                    // seconds after link-up. Arm the deferred restore
-                                    // and let the next ticks do it, verified.
-                                    restore_left = RESTORE_ATTEMPTS;
-                                    restore_at = Some(Instant::now() + RESTORE_SETTLE);
-                                    info!(
-                                        delay_secs = RESTORE_SETTLE.as_secs(),
-                                        "deferring config restore until the link settles"
-                                    );
-                                } else {
-                                    state_tx.send_modify(|s| {
-                                        // A failed Set* may have cleared this while the
-                                        // link was briefly down; a good poll proves it's back.
-                                        s.connected = true;
-                                        s.battery_pct = b.percentage;
-                                        s.charging = b.charging;
-                                    });
-                                }
-                            }
-                            Err(e) => {
-                                // Only a hidapi I/O error means the dongle is gone. Anything
-                                // else (bad status, odd payload) is the dongle talking to us,
-                                // so keep the handle — and always log it, it's diagnostic.
-                                let io_error = is_io_error(&e);
-                                if !io_error && !is_link_down(&e) {
-                                    warn!("unexpected battery poll response: {e:#}");
-                                }
-                                let attempt = if device_ready { 1 } else { rf_wait_count + 1 };
-                                debug!(attempt, error = %e, "battery poll failed");
-                                // On the first failure and periodically after, ask the dongle
-                                // itself whether it is alive — this separates "headset off /
-                                // not linked" from "dongle stuck" in the log.
-                                if !io_error && (attempt == 1 || attempt % 12 == 0) {
-                                    log_dongle_probe(d, attempt);
-                                }
-                                if io_error {
-                                    dev = None;
-                                }
-                                if device_ready {
-                                    warn!("headset disconnected: {e}");
-                                    device_ready = false;
-                                    restore_at = None;
-                                    rf_wait_count = 0;
-                                    state_tx.send_modify(|s| s.connected = false);
-                                } else {
-                                    rf_wait_count += 1;
-                                    if rf_wait_count == 1 || rf_wait_count.is_multiple_of(12) {
-                                        info!(
-                                            attempt = rf_wait_count,
-                                            error = %e,
-                                            "waiting for headset (is it powered on and paired to the dongle?)"
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            HidCommand::Tick => self.tick(),
 
             HidCommand::SetSidetone { level, reply } => {
                 info!(level, "set_sidetone");
-                let result = with_dev(&mut dev, &state_tx, |d| set_sidetone(d, level));
-                match &result {
-                    Ok(()) => {
-                        info!(level, "set_sidetone ok");
-                        state_tx.send_modify(|s| s.sidetone = level);
-                    }
-                    Err(e) => warn!("set_sidetone failed: {e}"),
-                }
+                let result = self.set(
+                    "sidetone",
+                    |d| set_sidetone(d, level),
+                    |c| c.sidetone = level,
+                    |s| s.sidetone = level,
+                );
                 let _ = reply.send(result);
             }
 
@@ -238,74 +172,409 @@ fn run(
                 reply,
             } => {
                 info!(enabled, level, "set_anc");
-                let result = with_dev(&mut dev, &state_tx, |d| set_anc(d, enabled, level));
-                match &result {
-                    Ok(()) => {
-                        info!(enabled, level, "set_anc ok");
-                        state_tx.send_modify(|s| {
-                            s.anc_enabled = enabled;
-                            s.anc_level = level;
-                        });
-                    }
-                    Err(e) => warn!("set_anc failed: {e}"),
-                }
+                let result = self.set(
+                    "anc",
+                    |d| set_anc(d, enabled, level),
+                    |c| {
+                        c.anc_enabled = enabled;
+                        c.anc_level = level;
+                    },
+                    |s| {
+                        s.anc_enabled = enabled;
+                        s.anc_level = level;
+                    },
+                );
                 let _ = reply.send(result);
             }
 
             HidCommand::SetPowerSavings { minutes, reply } => {
                 info!(minutes, "set_power_savings");
-                let result = with_dev(&mut dev, &state_tx, |d| set_power_savings(d, minutes));
-                match &result {
-                    Ok(()) => {
-                        info!(minutes, "set_power_savings ok");
-                        state_tx.send_modify(|s| s.power_savings_minutes = minutes);
-                    }
-                    Err(e) => warn!("set_power_savings failed: {e}"),
-                }
+                let result = self.set(
+                    "power_savings",
+                    |d| set_power_savings(d, minutes),
+                    |c| c.power_savings_minutes = minutes,
+                    |s| s.power_savings_minutes = minutes,
+                );
                 let _ = reply.send(result);
             }
 
             HidCommand::SetEq { preset, reply } => {
                 info!(preset, "set_eq");
-                let result = with_dev(&mut dev, &state_tx, |d| set_eq_preset(d, preset));
-                match &result {
-                    Ok(()) => {
-                        info!(preset, "set_eq ok");
-                        state_tx.send_modify(|s| s.eq_preset = preset);
-                    }
-                    Err(e) => warn!("set_eq failed: {e}"),
-                }
-                let _ = reply.send(result);
+                let _ = reply.send(self.set_eq(preset));
             }
 
             HidCommand::GetBattery { reply } => {
                 info!("get_battery");
-                let result = with_dev(&mut dev, &state_tx, query_battery);
+                let result = if self.link == Link::Down {
+                    Err(anyhow::anyhow!("headset not connected"))
+                } else {
+                    self.poll_battery()
+                };
                 match &result {
-                    Ok(b) => {
-                        info!(
-                            percentage = b.percentage,
-                            charging = b.charging,
-                            "get_battery ok"
-                        );
-                        state_tx.send_modify(|s| {
-                            s.battery_pct = b.percentage;
-                            s.charging = b.charging;
-                        });
-                    }
+                    Ok(b) => info!(
+                        percentage = b.percentage,
+                        charging = b.charging,
+                        "get_battery ok"
+                    ),
                     Err(e) => warn!("get_battery failed: {e}"),
                 }
                 let _ = reply.send(result);
             }
 
-            HidCommand::ApplyConfig { config: new_config } => {
-                config = new_config;
-                if let Some(d) = &dev {
-                    restore_config(d, &config);
-                    sync_from_device(d, &config, &state_tx);
+            HidCommand::VerifyConfig => {
+                // A pending restore verifies the config itself.
+                if self.link == Link::Stable
+                    && self.restore_at.is_none()
+                    && !self.sync_from_device()
+                    && self.link == Link::Stable
+                {
+                    warn!("the headset did not keep the new settings; restoring them");
+                    self.schedule_restore(RESTORE_RETRY);
                 }
             }
         }
+    }
+
+    fn tick(&mut self) {
+        if self.dev.is_none() {
+            self.try_open();
+        }
+        // Costs no write, and notices an unplugged dongle right away.
+        match self.dev.as_deref().map(device::drain) {
+            None => return,
+            Some(Err(e)) => return self.link_failed(&e),
+            // Something is talking again: don't sit out the rest of the backoff.
+            Some(Ok(n)) if n > 0 && self.link == Link::Down => self.next_check = self.now,
+            Some(Ok(_)) => {}
+        }
+
+        let restore_due = self.restore_at.is_some_and(|at| self.now >= at);
+        let settling = matches!(self.link, Link::Settling { .. });
+        if (restore_due || settling || self.now >= self.next_check) && self.poll_battery().is_err()
+        {
+            return;
+        }
+        // Not `restore_due`: the poll may just have found the link stable.
+        if self.restore_at.is_some_and(|at| self.now >= at) {
+            self.restore();
+        }
+    }
+
+    /// Open the dongle's hidraw control interface.
+    /// Does NOT wait for the wireless RF link — battery reads detect that. Open failures
+    /// are logged once per outage (a missing device is normal; a permission error is not).
+    fn try_open(&mut self) {
+        match (self.open)() {
+            Err(e) => {
+                if !self.open_err_logged {
+                    warn!("cannot open dongle: {e:#}");
+                    self.open_err_logged = true;
+                }
+            }
+            Ok(d) => {
+                self.open_err_logged = false;
+                info!("dongle opened, waiting for wireless link");
+                self.dev = Some(d);
+                self.misses = 0;
+                // Probe the new handle now; the old schedule may be a minute away.
+                self.next_check = self.now;
+            }
+        }
+    }
+
+    // -- link tracking ------------------------------------------------------
+
+    /// Read the battery, which doubles as the link check, and move the link state along.
+    fn poll_battery(&mut self) -> Result<BatteryState> {
+        let Some(d) = self.dev.as_deref() else {
+            anyhow::bail!("headset not connected");
+        };
+        let b = match query_battery(d) {
+            Ok(b) => b,
+            Err(e) => {
+                self.link_failed(&e);
+                return Err(e);
+            }
+        };
+        debug!(
+            percentage = b.percentage,
+            charging = b.charging,
+            link = ?self.link,
+            "battery poll"
+        );
+        self.next_check = self.now + LINK_CHECK_INTERVAL;
+        self.misses = 0;
+        match self.link {
+            Link::Down => {
+                let firmware = query_firmware(d)
+                    .inspect_err(|e| warn!("firmware version read failed: {e:#}"))
+                    .unwrap_or_default();
+                info!(percentage = b.percentage, firmware, "headset connected");
+                info!(
+                    delay_secs = RESTORE_SETTLE.as_secs(),
+                    "holding settings until the link has settled"
+                );
+                self.link = Link::Settling { since: self.now };
+                self.state_tx.send_modify(|s| s.firmware_version = firmware);
+            }
+            Link::Settling { since } if self.now >= since + RESTORE_SETTLE => {
+                info!("link is stable");
+                self.link = Link::Stable;
+                self.schedule_restore(Duration::ZERO);
+            }
+            _ => {}
+        }
+        self.state_tx.send_modify(|s| {
+            s.connected = true;
+            s.battery_pct = b.percentage;
+            s.charging = b.charging;
+        });
+        Ok(b)
+    }
+
+    /// The headset did not answer (properly): stop writing until it is stable again.
+    fn link_failed(&mut self, e: &anyhow::Error) {
+        // Only a hidapi I/O error means the dongle is gone. Anything else (bad status,
+        // odd payload) is the dongle talking to us, so keep the handle — and always log
+        // it, it's diagnostic.
+        let io_error = is_io_error(e);
+        if !io_error && !is_link_down(e) {
+            warn!("unexpected battery poll response: {e:#}");
+        }
+        let was_up = self.link != Link::Down;
+        let attempt = if was_up { 1 } else { self.misses + 1 };
+        debug!(attempt, error = %e, "battery poll failed");
+        // On the first failure and periodically after, ask the dongle itself whether it
+        // is alive — this separates "headset off / not linked" from "dongle stuck" in
+        // the log.
+        if !io_error && (attempt == 1 || attempt.is_multiple_of(12)) {
+            if let Some(d) = self.dev.as_deref() {
+                log_dongle_probe(d, attempt);
+            }
+        }
+
+        self.link = Link::Down;
+        self.restore_at = None;
+        self.state_tx.send_modify(|s| s.connected = false);
+        if was_up {
+            self.misses = 0;
+            warn!("headset disconnected: {e:#}; holding settings until the link is stable again");
+        } else {
+            self.misses += 1;
+            if self.misses == 1 || self.misses.is_multiple_of(12) {
+                info!(
+                    attempt = self.misses,
+                    error = %e,
+                    "waiting for headset (is it powered on and paired to the dongle?)"
+                );
+            }
+        }
+
+        if io_error {
+            warn!("dongle I/O error, closing handle: {e:#}");
+            self.dev = None;
+        } else if was_up || e.downcast_ref::<NoHeadsetLinked>().is_some() {
+            self.next_check = self.now; // the dongle answers for itself, so every tick is fine
+        } else {
+            let wait = silent_backoff(self.misses);
+            self.next_check = self.now + wait;
+            debug!(wait_secs = wait.as_secs_f32(), "backing off");
+        }
+    }
+
+    // -- settings -----------------------------------------------------------
+
+    /// Run one settings exchange. When it fails, a battery read tells a lost link from a
+    /// command the headset merely rejects or ignores.
+    fn exchange<T>(&mut self, f: impl FnOnce(&dyn HidIo) -> Result<T>) -> Result<T> {
+        let Some(d) = self.dev.as_deref() else {
+            anyhow::bail!("headset not connected");
+        };
+        let result = f(d);
+        match &result {
+            Err(e) if is_io_error(e) => self.link_failed(e),
+            Err(e) => {
+                debug!("command failed, checking the link: {e:#}");
+                let _ = self.poll_battery();
+            }
+            Ok(_) => {}
+        }
+        result
+    }
+
+    /// Write a setting the user changed, or hold it for the next restore when the link
+    /// is not stable or drops during the write.
+    fn set(
+        &mut self,
+        name: &str,
+        write: impl FnOnce(&dyn HidIo) -> Result<()>,
+        update_config: impl FnOnce(&mut Config),
+        update_state: impl FnOnce(&mut SharedState),
+    ) -> Result<SetOutcome> {
+        // The last check may be old, so make sure the headset is there before writing.
+        if self.link == Link::Stable && self.poll_battery().is_ok() {
+            match self.exchange(write) {
+                Ok(()) => {
+                    info!("set_{name} ok");
+                    update_config(&mut self.config);
+                    self.state_tx.send_modify(update_state);
+                    return Ok(SetOutcome::Applied);
+                }
+                Err(e) if self.link == Link::Stable => {
+                    warn!("set_{name} failed: {e:#}");
+                    return Err(e);
+                }
+                Err(e) => warn!("link lost while writing {name}: {e:#}"),
+            }
+        }
+        info!("holding {name} until the link is stable");
+        update_config(&mut self.config);
+        Ok(SetOutcome::Held)
+    }
+
+    fn set_eq(&mut self, preset: u8) -> Result<SetOutcome> {
+        let touched = Cell::new(false);
+        let mut result = self.set(
+            "eq",
+            |d| set_eq_preset(d, preset, &touched),
+            |c| c.eq_preset = preset,
+            |s| s.eq_preset = preset,
+        );
+        if result.is_err() && touched.get() {
+            // The link blinked: the headset answers again but has only part of the preset.
+            warn!("EQ preset {preset} was only partly written; sending all of it again");
+            self.config.eq_preset = preset;
+            self.schedule_restore(RESTORE_RETRY);
+            result = Ok(SetOutcome::Held);
+        }
+        if let Ok(outcome) = &result {
+            self.eq_pending = *outcome == SetOutcome::Held;
+        }
+        result
+    }
+
+    /// Restore the config after `delay`, with a fresh set of attempts.
+    fn schedule_restore(&mut self, delay: Duration) {
+        self.restore_left = RESTORE_ATTEMPTS;
+        self.restore_at = Some(self.now + delay);
+    }
+
+    /// Apply all config values to the device, verify them and schedule a retry if they
+    /// did not take. Best effort: a rejected command doesn't block the rest, but a lost
+    /// link ends it, and the next stable link starts over.
+    fn restore(&mut self) {
+        self.restore_at = None;
+        let c = self.config.clone();
+        let send_eq = c.eq_preset > 0 || self.eq_pending;
+        info!(
+            sidetone = c.sidetone,
+            eq = send_eq.then_some(c.eq_preset),
+            anc = c.anc_enabled,
+            power_savings = c.power_savings_minutes,
+            "restoring config to device"
+        );
+
+        self.restore_one("sidetone", |d| set_sidetone(d, c.sidetone));
+        if send_eq {
+            // The preset can't be read back, so all of it has to be acknowledged.
+            let sent = self.restore_one("eq", |d| set_eq_preset(d, c.eq_preset, &Cell::new(false)));
+            self.eq_pending = !sent;
+            if sent {
+                self.state_tx.send_modify(|s| s.eq_preset = c.eq_preset);
+            }
+        }
+        self.restore_one("anc", |d| set_anc(d, c.anc_enabled, c.anc_level));
+        self.restore_one("power_savings", |d| {
+            set_power_savings(d, c.power_savings_minutes)
+        });
+        let matched = self.sync_from_device();
+
+        if self.link != Link::Stable {
+            warn!("link lost during the restore; starting over once it is stable");
+        } else if matched && !self.eq_pending {
+            info!("config restored to the headset");
+        } else if self.restore_left > 1 {
+            self.restore_left -= 1;
+            self.restore_at = Some(self.now + RESTORE_RETRY);
+            warn!(
+                attempts_left = self.restore_left,
+                "config did not take on the headset; retrying"
+            );
+        } else {
+            warn!(
+                "could not confirm the config on the device after {RESTORE_ATTEMPTS} attempts; \
+                 giving up until the next reconnect or change"
+            );
+        }
+    }
+
+    /// One step of a restore; skipped once the link is lost.
+    fn restore_one(&mut self, name: &str, write: impl FnOnce(&dyn HidIo) -> Result<()>) -> bool {
+        self.link == Link::Stable
+            && self
+                .exchange(write)
+                .inspect_err(|e| warn!("restore {name} failed: {e:#}"))
+                .is_ok()
+    }
+
+    /// One read of `sync_from_device`; skipped once the link is lost.
+    fn read_back<T>(
+        &mut self,
+        name: &str,
+        read: impl FnOnce(&dyn HidIo) -> Result<T>,
+    ) -> Option<T> {
+        if self.link != Link::Stable {
+            return None;
+        }
+        self.exchange(read)
+            .inspect_err(|e| warn!("{name} read failed: {e:#}"))
+            .ok()
+    }
+
+    /// Read sidetone, ANC and auto power-off back from the headset and publish them,
+    /// so D-Bus/`status` show what the device actually has rather than what we sent.
+    /// Warns when a value differs from the config. Returns `false` then, or when nothing
+    /// could be read, so the caller can retry a restore that did not take.
+    fn sync_from_device(&mut self) -> bool {
+        let sidetone = self.read_back("sidetone", query_sidetone);
+        let anc = self.read_back("anc", query_anc);
+        let power_off = self.read_back("auto power-off", query_power_savings);
+        debug!(?sidetone, ?anc, ?power_off, "read back device state");
+
+        let expected = &self.config;
+        // Reading nothing back verifies nothing. A single unreadable value is fine:
+        // some headsets lack a feature (e.g. no ANC on the V2 X HyperSpeed).
+        let mut matched = sidetone.is_some() || anc.is_some() || power_off.is_some();
+        if sidetone.is_some_and(|v| v != expected.sidetone) {
+            warn!(device = ?sidetone, config = expected.sidetone, "sidetone on device differs from config");
+            matched = false;
+        }
+        if anc.is_some_and(|(on, lvl)| {
+            on != expected.anc_enabled || (on && lvl != expected.anc_level)
+        }) {
+            warn!(device = ?anc, config_enabled = expected.anc_enabled, config_level = expected.anc_level,
+                  "ANC on device differs from config");
+            matched = false;
+        }
+        if power_off.is_some_and(|v| v != expected.power_savings_minutes) {
+            warn!(device = ?power_off, config = expected.power_savings_minutes,
+                  "auto power-off on device differs from config");
+            matched = false;
+        }
+
+        self.state_tx.send_modify(|s| {
+            if let Some(v) = sidetone {
+                s.sidetone = v;
+            }
+            if let Some((on, lvl)) = anc {
+                s.anc_enabled = on;
+                s.anc_level = lvl;
+            }
+            if let Some(v) = power_off {
+                s.power_savings_minutes = v;
+            }
+        });
+        matched
     }
 }
 
@@ -313,33 +582,12 @@ fn run(
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Open the dongle's hidraw control interface.
-/// Does NOT wait for the wireless RF link — the Tick handler detects readiness via
-/// battery poll and restores config then. Open failures are logged once per outage
-/// (a missing device is normal; a permission error is not).
-fn try_open(err_logged: &mut bool) -> Option<HidDevice> {
-    match device::open() {
-        Err(e) => {
-            if !*err_logged {
-                warn!("cannot open dongle: {e:#}");
-                *err_logged = true;
-            }
-            None
-        }
-        Ok(d) => {
-            *err_logged = false;
-            info!("dongle opened, waiting for wireless link");
-            Some(d)
-        }
-    }
-}
-
 /// Ask the dongle itself (not the headset) for its edition ID and log the outcome.
 ///
 /// Read-only; Synapse sends the same command routinely. The point is the log line:
 /// if the dongle answers, the headset is off/unpaired; if even the dongle is silent,
 /// it is in the stuck state that only a physical replug has been seen to clear.
-fn log_dongle_probe(dev: &HidDevice, attempt: u32) {
+fn log_dongle_probe(dev: &dyn HidIo, attempt: u32) {
     let report = Report::new_with_flags(
         0x60,
         cmd::FLAGS_DONGLE,
@@ -411,126 +659,33 @@ fn lacks_config_req_quirk(attr: &str) -> bool {
         .is_ok_and(|bits| bits & USB_QUIRK_WINDOWS_CONFIG_REQ_SIZE == 0)
 }
 
+/// Pause before checking a silent dongle again, after `misses` failed checks in a row:
+/// 5, 10, 20, 40, then 60 s. Kept just under the tick so a check is not skipped.
+fn silent_backoff(misses: u32) -> Duration {
+    let secs = 5u64 << misses.saturating_sub(1).min(4);
+    Duration::from_secs(secs).min(SILENT_BACKOFF_MAX) - Duration::from_millis(500)
+}
+
+/// The dongle answered the battery query itself: no headset is linked to it.
+#[derive(Debug)]
+struct NoHeadsetLinked;
+
+impl std::fmt::Display for NoHeadsetLinked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "dongle reports no headset linked (battery=0xff)")
+    }
+}
+
 /// True when the hidraw handle itself failed (dongle unplugged) and must be reopened.
 fn is_io_error(e: &anyhow::Error) -> bool {
     e.chain().any(|c| c.is::<hidapi::HidError>())
-}
-
-/// Apply all config values to the device. Logs but does not fail on errors —
-/// best-effort restore so a single bad command doesn't block the rest.
-fn restore_config(dev: &HidDevice, config: &Config) {
-    info!(
-        sidetone = config.sidetone,
-        anc = config.anc_enabled,
-        power_savings = config.power_savings_minutes,
-        "restoring config to device"
-    );
-
-    if let Err(e) = set_sidetone(dev, config.sidetone) {
-        warn!("restore sidetone failed: {e}");
-    }
-    if config.eq_preset > 0 {
-        if let Err(e) = set_eq_preset(dev, config.eq_preset) {
-            warn!("restore eq failed: {e}");
-        }
-    }
-    if let Err(e) = set_anc(dev, config.anc_enabled, config.anc_level) {
-        warn!("restore anc failed: {e}");
-    }
-    if let Err(e) = set_power_savings(dev, config.power_savings_minutes) {
-        warn!("restore power_savings failed: {e}");
-    }
-}
-
-/// Read sidetone, ANC and auto power-off back from the headset and publish them,
-/// so D-Bus/`status` show what the device actually has rather than what we sent.
-/// Warns when a value differs from `expected`. Returns `false` then, or when nothing
-/// could be read, so the caller can retry a restore that did not take.
-fn sync_from_device(
-    dev: &HidDevice,
-    expected: &Config,
-    state_tx: &watch::Sender<SharedState>,
-) -> bool {
-    let sidetone = query_sidetone(dev)
-        .inspect_err(|e| warn!("sidetone read failed: {e:#}"))
-        .ok();
-    let anc = query_anc(dev)
-        .inspect_err(|e| warn!("anc read failed: {e:#}"))
-        .ok();
-    let power_off = query_power_savings(dev)
-        .inspect_err(|e| warn!("auto power-off read failed: {e:#}"))
-        .ok();
-    debug!(?sidetone, ?anc, ?power_off, "read back device state");
-
-    // Reading nothing back verifies nothing. A single unreadable value is fine:
-    // some headsets lack a feature (e.g. no ANC on the V2 X HyperSpeed).
-    let mut matched = sidetone.is_some() || anc.is_some() || power_off.is_some();
-    if sidetone.is_some_and(|v| v != expected.sidetone) {
-        warn!(device = ?sidetone, config = expected.sidetone, "sidetone on device differs from config");
-        matched = false;
-    }
-    if anc.is_some_and(|(on, lvl)| on != expected.anc_enabled || (on && lvl != expected.anc_level))
-    {
-        warn!(device = ?anc, config_enabled = expected.anc_enabled, config_level = expected.anc_level,
-              "ANC on device differs from config");
-        matched = false;
-    }
-    if power_off.is_some_and(|v| v != expected.power_savings_minutes) {
-        warn!(device = ?power_off, config = expected.power_savings_minutes,
-              "auto power-off on device differs from config");
-        matched = false;
-    }
-
-    state_tx.send_modify(|s| {
-        if let Some(v) = sidetone {
-            s.sidetone = v;
-        }
-        if let Some((on, lvl)) = anc {
-            s.anc_enabled = on;
-            s.anc_level = lvl;
-        }
-        if let Some(v) = power_off {
-            s.power_savings_minutes = v;
-        }
-    });
-    matched
-}
-
-/// Run `f` with the current device, clearing it on I/O failure.
-fn with_dev<T, F>(
-    dev: &mut Option<HidDevice>,
-    state_tx: &watch::Sender<SharedState>,
-    f: F,
-) -> Result<T>
-where
-    F: FnOnce(&HidDevice) -> Result<T>,
-{
-    match dev {
-        None => anyhow::bail!("headset not connected"),
-        Some(d) => {
-            let result = f(d);
-            if let Err(e) = &result {
-                if is_link_down(e) {
-                    warn!("headset not responding");
-                    state_tx.send_modify(|s| s.connected = false);
-                } else if is_io_error(e) {
-                    warn!("dongle I/O error, closing handle: {e:#}");
-                    *dev = None;
-                    state_tx.send_modify(|s| s.connected = false);
-                } else if e.downcast_ref::<device::DeviceStatusError>().is_some() {
-                    warn!("headset returned command error: {e}");
-                }
-            }
-            result
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
 // HID operations
 // ---------------------------------------------------------------------------
 
-fn set_sidetone(dev: &HidDevice, level: u8) -> Result<()> {
+fn set_sidetone(dev: &dyn HidIo, level: u8) -> Result<()> {
     // "Set Sidetone status" = on; Synapse sends this before setting the volume.
     let enable = Report::new(
         0x60,
@@ -549,7 +704,7 @@ fn set_sidetone(dev: &HidDevice, level: u8) -> Result<()> {
     Ok(())
 }
 
-fn query_battery(dev: &HidDevice) -> Result<BatteryState> {
+fn query_battery(dev: &dyn HidIo) -> Result<BatteryState> {
     let report = Report::new(0x60, cmd::BATTERY_CLASS, cmd::BATTERY_ID, &[0x00]);
     let response = device::send(dev, &report)?;
     let args = response.args();
@@ -558,8 +713,7 @@ fn query_battery(dev: &HidDevice) -> Result<BatteryState> {
     // Still a link-down (NoResponse downcasts through the context), but worded
     // differently from true silence so logs can tell the two apart.
     if args[0] == 0xff {
-        return Err(anyhow::Error::new(device::NoResponse)
-            .context("dongle reports no headset linked (battery=0xff)"));
+        return Err(anyhow::Error::new(device::NoResponse).context(NoHeadsetLinked));
     }
     anyhow::ensure!(
         args[0] <= 100,
@@ -572,7 +726,7 @@ fn query_battery(dev: &HidDevice) -> Result<BatteryState> {
     })
 }
 
-fn set_anc(dev: &HidDevice, enabled: bool, level: u8) -> Result<()> {
+fn set_anc(dev: &dyn HidIo, enabled: bool, level: u8) -> Result<()> {
     let level = level.clamp(cmd::ANC_LEVEL_MIN, cmd::ANC_LEVEL_MAX);
     let report = Report::new(
         0x60,
@@ -584,7 +738,7 @@ fn set_anc(dev: &HidDevice, enabled: bool, level: u8) -> Result<()> {
     Ok(())
 }
 
-fn set_power_savings(dev: &HidDevice, minutes: u8) -> Result<()> {
+fn set_power_savings(dev: &dyn HidIo, minutes: u8) -> Result<()> {
     let report = Report::new(
         0x60,
         cmd::POWER_SAVINGS_CLASS,
@@ -645,7 +799,9 @@ const EQ_COMMIT: [[u8; 12]; 5] = [
     ],
 ];
 
-fn set_eq_preset(dev: &HidDevice, preset: u8) -> Result<()> {
+/// `touched` is set once the headset may hold part of the sequence. If it then fails,
+/// the whole sequence must be sent again; it cannot be resumed from the middle.
+fn set_eq_preset(dev: &dyn HidIo, preset: u8, touched: &Cell<bool>) -> Result<()> {
     anyhow::ensure!(
         preset < cmd::EQ_PRESET_COUNT,
         "preset index out of range (0–8)"
@@ -672,6 +828,7 @@ fn set_eq_preset(dev: &HidDevice, preset: u8) -> Result<()> {
     )?;
 
     // 2. SET bands
+    touched.set(true);
     device::send(
         dev,
         &Report::new(0x60, cmd::EQ_BANDS_CLASS, cmd::EQ_BANDS_ID, &bands),
@@ -698,7 +855,7 @@ fn set_eq_preset(dev: &HidDevice, preset: u8) -> Result<()> {
     Ok(())
 }
 
-fn query_anc(dev: &HidDevice) -> Result<(bool, u8)> {
+fn query_anc(dev: &dyn HidIo) -> Result<(bool, u8)> {
     let report = Report::new(0x60, cmd::ANC_GET_CLASS, cmd::ANC_ID, &[0x00, 0x00, 0x00]);
     let response = device::send(dev, &report)?;
     let args = response.args();
@@ -712,7 +869,7 @@ fn query_anc(dev: &HidDevice) -> Result<(bool, u8)> {
     Ok((args[0] == 1, args[1]))
 }
 
-fn query_power_savings(dev: &HidDevice) -> Result<u8> {
+fn query_power_savings(dev: &dyn HidIo) -> Result<u8> {
     let report = Report::new(
         0x60,
         cmd::POWER_SAVINGS_GET_CLASS,
@@ -726,7 +883,7 @@ fn query_power_savings(dev: &HidDevice) -> Result<u8> {
 }
 
 /// Firmware as "1.4.4", or "1.4.4 / 1.3.3" when the two reported components differ.
-fn query_firmware(dev: &HidDevice) -> Result<String> {
+fn query_firmware(dev: &dyn HidIo) -> Result<String> {
     let report = Report::new(0x60, cmd::FIRMWARE_CLASS, cmd::FIRMWARE_ID, &[0x00; 9]);
     let response = device::send(dev, &report)?;
     let args = response.args();
@@ -742,7 +899,7 @@ fn query_firmware(dev: &HidDevice) -> Result<String> {
     Ok(if a == b { a } else { format!("{a} / {b}") })
 }
 
-fn query_sidetone(dev: &HidDevice) -> Result<u8> {
+fn query_sidetone(dev: &dyn HidIo) -> Result<u8> {
     let report = Report::new(
         0x60,
         cmd::SIDETONE_GET_CLASS,
@@ -759,6 +916,9 @@ fn query_sidetone(dev: &HidDevice) -> Result<u8> {
     );
     Ok(args[0])
 }
+
+#[cfg(test)]
+mod sim_tests;
 
 #[cfg(test)]
 mod tests {
