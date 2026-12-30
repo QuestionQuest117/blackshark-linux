@@ -11,7 +11,7 @@ use super::*;
 const TICK: Duration = Duration::from_secs(5);
 
 /// Every (class, id) the daemon may send. Anything else fails the test.
-const ALLOWED: [(u8, u8); 14] = [
+const ALLOWED: [(u8, u8); 12] = [
     (cmd::BATTERY_CLASS, cmd::BATTERY_ID),
     (cmd::FIRMWARE_CLASS, cmd::FIRMWARE_ID),
     (cmd::EDITION_CLASS, cmd::EDITION_ID),
@@ -19,9 +19,7 @@ const ALLOWED: [(u8, u8); 14] = [
     (cmd::SIDETONE_SET_CLASS, cmd::SIDETONE_ID),
     (cmd::SIDETONE_GET_CLASS, cmd::SIDETONE_ID),
     (cmd::EQ_STATE_CLASS, cmd::EQ_STATE_ID),
-    (cmd::EQ_BANDS_CLASS, cmd::EQ_BANDS_ID),
     (cmd::EQ_META_CLASS, cmd::EQ_META_ID),
-    (cmd::EQ_COMMIT_CLASS, cmd::EQ_COMMIT_ID),
     (cmd::ANC_CLASS, cmd::ANC_ID),
     (cmd::ANC_GET_CLASS, cmd::ANC_ID),
     (cmd::POWER_SAVINGS_CLASS, cmd::POWER_SAVINGS_ID),
@@ -29,13 +27,11 @@ const ALLOWED: [(u8, u8); 14] = [
 ];
 
 /// Commands that change something on the headset (everything but reads).
-const WRITES: [u8; 8] = [
+const WRITES: [u8; 6] = [
     cmd::SIDETONE_ENABLE_CLASS,
     cmd::SIDETONE_SET_CLASS,
     cmd::EQ_STATE_CLASS,
-    cmd::EQ_BANDS_CLASS,
     cmd::EQ_META_CLASS,
-    cmd::EQ_COMMIT_CLASS,
     cmd::ANC_CLASS,
     cmd::POWER_SAVINGS_CLASS,
 ];
@@ -47,6 +43,8 @@ struct Sim {
     reports_unlinked: bool,
     /// Lose the link when a command of this class arrives (it is not answered)...
     drop_on: Option<u8>,
+    /// ...or when the last command of an EQ switch arrives...
+    drop_on_eq_apply: bool,
     /// ...and have it back in time for the next command.
     blink: bool,
     /// Acknowledge writes without keeping them.
@@ -56,9 +54,10 @@ struct Sim {
     sidetone: u8,
     anc: [u8; 2],
     power_savings: u8,
-    /// Preset whose five commands all arrived, and how far the current sequence got.
+    /// Active preset, and the one sent since the last EQ_STATE [1] (`None` before that).
     eq: Option<u8>,
-    eq_steps: Vec<u8>,
+    eq_begun: bool,
+    eq_next: Option<u8>,
     /// Every preset the EQ was switched to.
     eq_history: Vec<u8>,
     /// Announce presets we set as if the button had been pressed.
@@ -82,10 +81,12 @@ impl Sim {
         if flags == cmd::FLAGS_DONGLE {
             return self.reply(class, &[1]);
         }
-        if self.drop_on == Some(class) {
+        let eq_apply = class == cmd::EQ_STATE_CLASS && args[0] == 2;
+        if self.drop_on == Some(class) || (self.drop_on_eq_apply && eq_apply) {
             self.drop_on = None;
+            self.drop_on_eq_apply = false;
             self.linked = self.blink;
-            self.eq_steps.clear();
+            self.eq_begun = false;
             return;
         }
         if !self.linked {
@@ -107,16 +108,18 @@ impl Sim {
             cmd::SIDETONE_SET_CLASS if keep => self.sidetone = args[0],
             cmd::ANC_CLASS if keep => self.anc = [args[0], args[1]],
             cmd::POWER_SAVINGS_CLASS if keep => self.power_savings = args[0],
-            cmd::EQ_STATE_CLASS if args[0] == 1 => self.eq_steps = vec![class],
-            cmd::EQ_STATE_CLASS | cmd::EQ_BANDS_CLASS | cmd::EQ_META_CLASS => {
-                self.eq_steps.push(class)
+            cmd::EQ_STATE_CLASS if args[0] == 1 => {
+                self.eq_begun = true;
+                self.eq_next = None;
             }
-            cmd::EQ_COMMIT_CLASS => {
-                let full = [0xe1, 0x95, 0xe0, 0xe1];
-                self.eq = (self.eq_steps == full).then_some(args[0]);
+            // Acknowledged either way, but only active=1 switches (seen on a PC dongle).
+            cmd::EQ_META_CLASS if self.eq_begun && args[3] == 1 => self.eq_next = Some(args[0]),
+            cmd::EQ_STATE_CLASS if self.eq_begun && self.eq_next.is_some() => {
+                self.eq_begun = false;
+                self.eq = self.eq_next.take();
                 self.eq_history.extend(self.eq);
                 if self.echo_eq {
-                    self.announce_eq(args[0]);
+                    self.eq.into_iter().for_each(|p| self.announce_eq(p));
                 }
                 if let Some(n) = &mut self.drop_after_eq {
                     *n -= 1;
@@ -206,6 +209,7 @@ impl Bench {
             linked: true,
             reports_unlinked: false,
             drop_on: None,
+            drop_on_eq_apply: false,
             blink: false,
             ignore_writes: false,
             unsupported: None,
@@ -213,7 +217,8 @@ impl Bench {
             anc: [0, 1],
             power_savings: 0,
             eq: None,
-            eq_steps: vec![],
+            eq_begun: false,
+            eq_next: None,
             eq_history: vec![],
             echo_eq: false,
             drop_after_eq: None,
@@ -356,13 +361,10 @@ fn settling_starts_over_when_the_link_drops_again() {
 #[test]
 fn dropout_in_the_middle_of_an_eq_write() {
     // Lose the link on each step of the sequence after the first.
-    for step in [
-        cmd::EQ_BANDS_CLASS,
-        cmd::EQ_META_CLASS,
-        cmd::EQ_COMMIT_CLASS,
-    ] {
+    for step in [cmd::EQ_META_CLASS, cmd::EQ_STATE_CLASS] {
         let mut b = Bench::stable(config());
-        b.sim().drop_on = Some(step);
+        b.sim().drop_on_eq_apply = step == cmd::EQ_STATE_CLASS;
+        b.sim().drop_on = (step == cmd::EQ_META_CLASS).then_some(step);
         assert_eq!(b.set_eq(3).unwrap(), SetOutcome::Held);
         assert!(!b.connected());
         assert_eq!(b.take_writes().last(), Some(&step), "wrote after the drop");
@@ -402,6 +404,15 @@ fn half_written_eq_is_resent_when_the_link_only_blinked() {
     assert!(b.connected());
     b.ticks(1);
     assert_eq!(b.sim().eq, Some(1));
+}
+
+#[test]
+fn every_preset_is_switched_to() {
+    let mut b = Bench::stable(config());
+    for preset in 0..cmd::EQ_PRESET_COUNT {
+        assert_eq!(b.set_eq(preset).unwrap(), SetOutcome::Applied);
+        assert_eq!(b.sim().eq, Some(preset));
+    }
 }
 
 #[test]
@@ -604,14 +615,11 @@ fn dropout_during_the_eq_refresh_ends_on_the_users_preset() {
         assert_eq!(b.saved.borrow().eq_preset, 0);
 
         // ...and in the middle of either switch.
-        for step in [
-            cmd::EQ_BANDS_CLASS,
-            cmd::EQ_META_CLASS,
-            cmd::EQ_COMMIT_CLASS,
-        ] {
+        for drop_on in [Some(cmd::EQ_META_CLASS), None] {
             let mut b = Bench::new(Config::default());
             b.sim().echo_eq = echo;
-            b.sim().drop_on = Some(step);
+            b.sim().drop_on_eq_apply = drop_on.is_none();
+            b.sim().drop_on = drop_on;
             b.ticks(4);
             b.sim().linked = true;
             b.ticks(5);
