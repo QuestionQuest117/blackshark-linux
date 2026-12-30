@@ -1,10 +1,26 @@
 use anyhow::{bail, Context, Result};
-use hidapi::{HidApi, HidDevice};
+use hidapi::{HidApi, HidDevice, HidResult};
 use std::time::{Duration, Instant};
 
 use tracing::{debug, info};
 
 use blackshark_protocol::{Report, ResponseStatus, REPORT_LEN};
+
+/// The two hidraw calls the protocol needs, so tests can stand in for a headset.
+pub trait HidIo {
+    fn write(&self, data: &[u8]) -> HidResult<usize>;
+    fn read_timeout(&self, buf: &mut [u8], timeout: i32) -> HidResult<usize>;
+}
+
+impl HidIo for HidDevice {
+    fn write(&self, data: &[u8]) -> HidResult<usize> {
+        HidDevice::write(self, data)
+    }
+
+    fn read_timeout(&self, buf: &mut [u8], timeout: i32) -> HidResult<usize> {
+        HidDevice::read_timeout(self, buf, timeout)
+    }
+}
 
 const VID: u16 = 0x1532;
 
@@ -110,16 +126,20 @@ impl std::error::Error for NoResponse {}
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(2);
 const BUSY_RETRIES: u32 = 3;
 
-/// Discard any reports already queued on the interrupt IN endpoint.
+/// Discard any reports already queued on the interrupt IN endpoint and return how many
+/// there were. Sends nothing; an error means the dongle is gone.
 ///
 /// The headset pushes unsolicited reports (e.g. charging-state changes), which would
 /// otherwise be read as the reply to the next command.
-fn drain(dev: &HidDevice) {
+pub fn drain(dev: &dyn HidIo) -> Result<usize> {
     let mut buf = [0u8; REPORT_LEN];
-    while let Ok(n) = dev.read_timeout(&mut buf, 0) {
+    let mut discarded = 0;
+    loop {
+        let n = dev.read_timeout(&mut buf, 0).context("HID read failed")?;
         if n == 0 {
-            break;
+            return Ok(discarded);
         }
+        discarded += 1;
         // A late reply to an earlier timed-out command shows up here — worth seeing.
         debug!(rx = %hex(&buf[..n.min(16)]), "discarding queued report");
     }
@@ -127,7 +147,7 @@ fn drain(dev: &HidDevice) {
 
 /// Read until a response to `request` arrives (same class, sub=0x01), skipping
 /// unsolicited pushes and malformed reports. `Ok(None)` means the deadline passed.
-fn read_response(dev: &HidDevice, request: &Report) -> Result<Option<Report>> {
+fn read_response(dev: &dyn HidIo, request: &Report) -> Result<Option<Report>> {
     let class = request.as_bytes()[10];
     let deadline = Instant::now() + RESPONSE_TIMEOUT;
     let mut buf = [0u8; REPORT_LEN];
@@ -166,9 +186,9 @@ fn hex(bytes: &[u8]) -> String {
 ///
 /// Errors: an `NoResponse` source means the link is silent; any other error is an
 /// I/O failure (device unplugged) or a device-reported failure status.
-pub fn send(dev: &HidDevice, report: &Report) -> Result<Report> {
+pub fn send(dev: &dyn HidIo, report: &Report) -> Result<Report> {
     for _ in 0..BUSY_RETRIES {
-        drain(dev);
+        drain(dev)?;
         debug!(tx = %hex(&report.as_bytes()[..16]), "send");
         dev.write(report.as_bytes()).context("HID write failed")?;
         let Some(response) = read_response(dev, report)? else {
