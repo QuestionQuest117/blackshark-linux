@@ -48,8 +48,8 @@ blackshark-ctl monitor                        # stream live changes
 ```
 
 `blackshark-gui` opens the settings panel (its Advanced tab has daemon controls, a log viewer and the
-experimental PipeWire game/chat mix). `blackshark-tray` shows battery and quick toggles; to start it on
-login: `install -m644 pkg/blackshark-tray.desktop ~/.config/autostart/`.
+experimental PipeWire game/chat mix). `blackshark-tray` shows battery and quick toggles; click its icon to
+open the settings panel. To start it on login, turn that on in the panel's Advanced tab.
 
 ## Troubleshooting
 

@@ -422,7 +422,9 @@ component AdvancedTab inherits ScrollView {
     in property <[LogLine]>               log-lines;
     in-out property <bool>                pipewire-enabled;
     in property <string>                  app-version;
+    in-out property <bool>                tray-autostart;
 
+    callback set-tray-autostart(bool);
     callback teardown-sinks();
     callback rebuild-sinks();
     callback start-daemon();
@@ -453,6 +455,18 @@ component AdvancedTab inherits ScrollView {
                     checked <=> pipewire-enabled;
                     toggled => { toggle-pipewire(self.checked); }
                 }
+            }
+        }
+    }
+
+    GroupBox {
+        title: "System Tray";
+        HorizontalBox {
+            spacing: 8px;
+            Text { text: "Start the tray icon at login"; color: Palette.foreground; vertical-alignment: center; }
+            Switch {
+                checked <=> tray-autostart;
+                toggled => { set-tray-autostart(self.checked); }
             }
         }
     }
@@ -582,6 +596,7 @@ export component MainWindow inherits Window {
     in property <[LogLine]>   log-lines;
     in-out property <bool>    pipewire-enabled;
     in property <string>      app-version;
+    in-out property <bool>    tray-autostart;
 
     // Callbacks → Rust
     callback set-eq(int);
@@ -598,6 +613,7 @@ export component MainWindow inherits Window {
     callback stop-daemon();
     callback restart-daemon();
     callback toggle-pipewire(bool);
+    callback set-tray-autostart(bool);
 
     HorizontalBox {
         padding: 0;
@@ -680,6 +696,8 @@ export component MainWindow inherits Window {
             log-lines:        log-lines;
             pipewire-enabled <=> pipewire-enabled;
             app-version:      app-version;
+            tray-autostart <=> tray-autostart;
+            set-tray-autostart(en) => { set-tray-autostart(en); }
             teardown-sinks()  => { teardown-sinks(); }
             rebuild-sinks()   => { rebuild-sinks(); }
             start-daemon()    => { start-daemon(); }
