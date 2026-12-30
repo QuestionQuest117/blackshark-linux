@@ -50,6 +50,13 @@ pub enum Setup {
     Installed { replug: bool },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Outputs {
+    pub setup: Setup,
+    /// The headset's own Game and Chat outputs are both in use right now.
+    pub active: bool,
+}
+
 /// The dongle's sound card as PipeWire sees it.
 #[derive(Debug, Default)]
 struct Card {
@@ -59,15 +66,26 @@ struct Card {
     has_game_output: bool,
 }
 
-pub async fn detect() -> Setup {
+impl Card {
+    fn outputs_active(&self) -> bool {
+        self.active_profile.contains("stereo-game") && self.active_profile.contains("-chat")
+    }
+}
+
+pub async fn detect() -> Outputs {
     let rule = std::fs::read_to_string(RULE_PATH).ok();
     let exists = Path::new(RULE_PATH).symlink_metadata().is_ok();
-    decide(
+    let card = find_card().await;
+    let setup = decide(
         exists.then(|| rule.as_deref() == Some(RULE)),
         other_rule(&RULE_DIRS.map(PathBuf::from)),
         Path::new(PROFILE_SET).exists(),
-        find_card().await.as_ref(),
-    )
+        card.as_ref(),
+    );
+    Outputs {
+        setup,
+        active: card.is_some_and(|c| c.outputs_active()),
+    }
 }
 
 /// `our_file`: whether the file at `RULE_PATH` is unchanged, `None` if there is none.
@@ -259,6 +277,14 @@ mod tests {
             let setup = decide(None, other_rule, profile_set_exists, card.as_ref());
             assert!(matches!(setup, Setup::None(_)), "{setup:?}");
         }
+    }
+
+    #[test]
+    fn outputs_are_active_only_while_their_profile_is_selected() {
+        assert!(both().unwrap().outputs_active());
+        assert!(!plain().unwrap().outputs_active());
+        let available = card(&["output:stereo-game+output:stereo-chat"], "off", None);
+        assert!(!available.unwrap().outputs_active());
     }
 
     #[test]
