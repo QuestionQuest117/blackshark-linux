@@ -53,14 +53,15 @@ async fn main() -> Result<()> {
         }
     };
 
-    // Config watch channel — D-Bus methods send updated configs here.
-    let (config_tx, mut config_rx) = watch::channel(initial_config.clone());
+    // Config watch channel — D-Bus methods and the HID actor send updated configs here.
+    let (config_tx, mut config_rx) = watch::channel(initial_config);
 
     let (cmd_tx, cmd_rx) = mpsc::channel::<hid_actor::HidCommand>(32);
     let (state_tx, state_rx) = watch::channel(SharedState::default());
 
-    // Spawn HID actor. Pass initial config so it can restore on first connect.
-    hid_actor::spawn(cmd_rx, state_tx.clone(), initial_config);
+    // Spawn HID actor. It restores the config on connect, and updates it when the
+    // headset's own EQ button is pressed.
+    hid_actor::spawn(cmd_rx, state_tx.clone(), config_tx.clone());
 
     // Periodic tick → drives reconnect attempts and link checks.
     let tick_tx = cmd_tx.clone();

@@ -42,6 +42,7 @@ blackshark-ctl status                         # JSON
 blackshark-ctl battery
 blackshark-ctl sidetone <0-15>
 blackshark-ctl eq <0-8>                       # 0 = Flat
+blackshark-ctl eq-refresh <on|off>            # see "No bass after power-on"
 blackshark-ctl anc <on|off> [level 1-4]
 blackshark-ctl power-savings <0|15|30|45|60>  # minutes
 blackshark-ctl monitor                        # stream live changes
@@ -74,6 +75,13 @@ Otherwise the dongle isn't linked to the headset (audio can still play,
 because the dongle is also a USB sound card). Check that the headset is on, in 2.4GHz mode (green LED,
 not white/Bluetooth), and on firmware 1.3.x+. If it lost its pairing, re-pair it with Razer's pairing
 tool on Windows ([#7](https://github.com/RiskRunner0/blackshark-linux/issues/7)).
+
+### No bass after power-on
+
+The headset can come up without bass until the EQ preset is changed. The daemon therefore switches to
+another preset and back once per power-on, about 10 seconds after the headset connects. An outage shorter
+than 30 seconds counts as a dropout, not a power-on. Presets picked with the button on the headset are
+followed. Turn it off with `blackshark-ctl eq-refresh off` or in the GUI's Audio tab.
 
 ### Dongle ignores commands but audio works
 

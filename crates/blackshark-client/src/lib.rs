@@ -64,6 +64,13 @@ pub trait Headset {
     #[zbus(property)]
     fn firmware_version(&self) -> zbus::Result<String>;
 
+    /// Whether to switch the EQ to another preset and back at headset power-on.
+    #[zbus(property)]
+    fn eq_refresh(&self) -> zbus::Result<bool>;
+
+    #[zbus(property)]
+    fn set_eq_refresh(&self, enabled: bool) -> zbus::Result<()>;
+
     /// Emitted when the battery level changes.
     #[zbus(signal)]
     fn battery_changed(&self, percentage: u8, charging: bool) -> zbus::Result<()>;

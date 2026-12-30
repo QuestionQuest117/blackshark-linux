@@ -15,6 +15,9 @@ pub struct Config {
     pub anc_enabled: bool,
     pub anc_level: u8,             // 1–4
     pub power_savings_minutes: u8, // 0=off, 15/30/45/60
+    /// Switch the EQ to another preset and back once per headset power-on, which brings
+    /// back bass that some headsets lose when powered on.
+    pub eq_refresh: bool,
 }
 
 impl Default for Config {
@@ -25,6 +28,7 @@ impl Default for Config {
             anc_enabled: false,
             anc_level: 1,
             power_savings_minutes: 0,
+            eq_refresh: true,
         }
     }
 }

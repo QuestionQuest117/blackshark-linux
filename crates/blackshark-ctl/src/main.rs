@@ -23,6 +23,11 @@ enum Command {
         #[arg(value_name = "PRESET", value_parser = clap::value_parser!(u8).range(0..=8))]
         preset: u8,
     },
+    /// Switch the EQ to another preset and back at headset power-on (for missing bass)
+    EqRefresh {
+        #[arg(value_name = "on|off", value_parser = parse_bool, action = clap::ArgAction::Set)]
+        enabled: bool,
+    },
     /// Set sidetone level (0–15)
     Sidetone {
         #[arg(value_name = "LEVEL", value_parser = clap::value_parser!(u8).range(0..=15))]
@@ -66,8 +71,8 @@ async fn main() -> Result<()> {
     let conn = Connection::session().await?;
     let proxy = HeadsetProxy::new(&conn).await?;
 
-    // monitor doesn't need the headset to be connected — it just watches
-    if !matches!(cli.command, Command::Monitor) {
+    // monitor just watches and eq-refresh is a daemon setting: neither needs the headset
+    if !matches!(cli.command, Command::Monitor | Command::EqRefresh { .. }) {
         let connected = proxy.connected().await.map_err(|e| {
             anyhow::anyhow!(
                 "cannot reach blacksharkd on the session bus (is it running? \
@@ -86,6 +91,13 @@ async fn main() -> Result<()> {
         Command::Eq { preset } => {
             proxy.set_eq(preset).await?;
             println!("EQ preset set to {preset}");
+        }
+        Command::EqRefresh { enabled } => {
+            proxy.set_eq_refresh(enabled).await?;
+            println!(
+                "EQ refresh at power-on: {}",
+                if enabled { "on" } else { "off" }
+            );
         }
         Command::Sidetone { level } => {
             proxy.set_sidetone(level).await?;
@@ -135,6 +147,7 @@ struct Status {
     anc_enabled: bool,
     anc_level: u8,
     power_savings_minutes: u8,
+    eq_refresh: bool,
     firmware_version: String,
 }
 
@@ -147,6 +160,7 @@ async fn cmd_status(proxy: &HeadsetProxy<'_>) -> Result<()> {
         anc_enabled: proxy.anc_enabled().await?,
         anc_level: proxy.anc_level().await?,
         power_savings_minutes: proxy.power_savings_minutes().await?,
+        eq_refresh: proxy.eq_refresh().await?,
         firmware_version: proxy.firmware_version().await?,
     };
     println!("{}", serde_json::to_string_pretty(&status)?);

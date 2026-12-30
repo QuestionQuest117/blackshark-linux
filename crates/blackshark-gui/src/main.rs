@@ -115,6 +115,7 @@ async fn main() -> Result<()> {
 
     // Load initial state from daemon.
     if let Ok(proxy) = HeadsetProxy::new(&conn).await {
+        window.set_eq_refresh(proxy.eq_refresh().await.unwrap_or(true));
         if let Ok(connected) = proxy.connected().await {
             window.set_connected(connected);
             if connected {
@@ -219,6 +220,18 @@ async fn main() -> Result<()> {
             tokio::spawn(async move {
                 if let Ok(proxy) = HeadsetProxy::new(&conn).await {
                     let _ = proxy.set_eq(preset as u8).await;
+                }
+            });
+        });
+    }
+
+    {
+        let conn = conn.clone();
+        window.on_set_eq_refresh(move |enabled| {
+            let conn = conn.clone();
+            tokio::spawn(async move {
+                if let Ok(proxy) = HeadsetProxy::new(&conn).await {
+                    let _ = proxy.set_eq_refresh(enabled).await;
                 }
             });
         });

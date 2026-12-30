@@ -59,6 +59,12 @@ struct Sim {
     /// Preset whose five commands all arrived, and how far the current sequence got.
     eq: Option<u8>,
     eq_steps: Vec<u8>,
+    /// Every preset the EQ was switched to.
+    eq_history: Vec<u8>,
+    /// Announce presets we set as if the button had been pressed.
+    echo_eq: bool,
+    /// Lose the link after this many more completed EQ switches.
+    drop_after_eq: Option<u8>,
     replies: VecDeque<[u8; 64]>,
     /// Classes of all commands received since the last `take_log`.
     log: Vec<u8>,
@@ -108,10 +114,38 @@ impl Sim {
             cmd::EQ_COMMIT_CLASS => {
                 let full = [0xe1, 0x95, 0xe0, 0xe1];
                 self.eq = (self.eq_steps == full).then_some(args[0]);
+                self.eq_history.extend(self.eq);
+                if self.echo_eq {
+                    self.announce_eq(args[0]);
+                }
+                if let Some(n) = &mut self.drop_after_eq {
+                    *n -= 1;
+                    if *n == 0 {
+                        self.drop_after_eq = None;
+                        if self.blink {
+                            self.drop_on = Some(cmd::EQ_META_CLASS); // in the next switch
+                        } else {
+                            self.linked = false;
+                        }
+                        // The reply still makes it out.
+                    }
+                }
             }
             _ => {}
         }
         self.reply(class, &[]);
+    }
+
+    /// Press the EQ button until it reaches this preset (as captured from a PC dongle).
+    fn press_eq_button(&mut self, preset: u8) {
+        self.eq = Some(preset);
+        self.announce_eq(preset);
+    }
+
+    fn announce_eq(&mut self, preset: u8) {
+        let mut r = [0u8; 64];
+        r[..16].copy_from_slice(&[2, 2, 0x60, 0, 0, 0, 0x0a, 0, 0, 0, 0x60, 2, 6, preset, 0, 1]);
+        self.replies.push_back(r);
     }
 
     fn reply(&mut self, class: u8, args: &[u8]) {
@@ -161,6 +195,7 @@ struct Bench {
     sim: Rc<RefCell<Sim>>,
     actor: Actor,
     state: watch::Receiver<SharedState>,
+    saved: watch::Sender<Config>,
     now: Instant,
 }
 
@@ -179,6 +214,9 @@ impl Bench {
             power_savings: 0,
             eq: None,
             eq_steps: vec![],
+            eq_history: vec![],
+            echo_eq: false,
+            drop_after_eq: None,
             replies: VecDeque::new(),
             log: vec![],
         }));
@@ -188,11 +226,13 @@ impl Bench {
             anyhow::ensure!(handle.borrow().plugged, "not plugged in");
             Ok(Box::new(SimIo(handle.clone())))
         });
-        let actor = Actor::new(open, state_tx, config);
+        let saved = watch::Sender::new(config);
+        let actor = Actor::new(open, state_tx, saved.clone());
         Self {
             sim,
             actor,
             state,
+            saved,
             now: Instant::now(),
         }
     }
@@ -246,6 +286,23 @@ impl Bench {
         log
     }
 
+    fn take_eq_history(&self) -> Vec<u8> {
+        std::mem::take(&mut self.sim().eq_history)
+    }
+
+    /// Lose the link for about this many ticks after it is noticed, then wait for the
+    /// restore to be over.
+    fn outage(&mut self, ticks: u32) {
+        self.sim().linked = false;
+        self.ticks(7); // the next link check notices
+        assert!(!self.connected());
+        self.ticks(ticks);
+        self.sim().linked = true;
+        self.sim().reply(0x2a, &[1]); // ends any backoff
+        self.ticks(4);
+        assert_eq!(self.actor.link, Link::Stable);
+    }
+
     fn connected(&self) -> bool {
         self.state.borrow().connected
     }
@@ -258,6 +315,7 @@ fn config() -> Config {
         anc_enabled: true,
         anc_level: 4,
         power_savings_minutes: 30,
+        eq_refresh: true,
     }
 }
 
@@ -466,6 +524,178 @@ fn ignored_command_is_not_taken_for_a_dropout() {
     assert!(b.set_eq(3).is_err());
     assert!(b.connected());
     assert_eq!(b.actor.config.eq_preset, 0);
+    b.take_log();
+    b.ticks(20);
+    assert_eq!(b.take_writes(), []);
+}
+
+#[test]
+fn eq_is_refreshed_once_per_power_on() {
+    let mut b = Bench::new(config());
+    b.ticks(4);
+    // The restore, then the other preset and back.
+    assert_eq!(b.take_eq_history(), [2, 0, 2]);
+    b.ticks(100);
+    assert_eq!(b.take_eq_history(), []);
+
+    b.outage(20);
+    assert_eq!(b.take_eq_history(), [2, 0, 2], "powered off and on");
+    assert_eq!(b.saved.borrow().eq_preset, 2);
+}
+
+#[test]
+fn eq_is_not_refreshed_after_a_short_dropout() {
+    let mut b = Bench::stable(config());
+    b.take_eq_history();
+    b.sim().linked = false;
+    assert_eq!(b.set_sidetone(5).unwrap(), SetOutcome::Held);
+    b.ticks(2);
+    b.sim().linked = true;
+    b.ticks(5);
+    assert_eq!(b.actor.link, Link::Stable);
+    assert_eq!(b.take_eq_history(), [2], "only the normal restore");
+}
+
+#[test]
+fn eq_refresh_works_from_the_flat_preset() {
+    let mut b = Bench::new(Config::default());
+    b.ticks(4);
+    assert_eq!(b.take_eq_history(), [1, 0]);
+}
+
+#[test]
+fn eq_refresh_can_be_turned_off() {
+    let mut b = Bench::new(Config {
+        eq_refresh: false,
+        ..config()
+    });
+    b.ticks(4);
+    assert_eq!(b.take_eq_history(), [2]);
+    b.saved.send_modify(|c| c.eq_refresh = true);
+    b.ticks(20);
+    assert_eq!(b.take_eq_history(), [], "waits for the next power-on");
+    b.outage(20);
+    assert_eq!(b.take_eq_history(), [2, 0, 2]);
+}
+
+#[test]
+fn dropout_during_the_eq_refresh_ends_on_the_users_preset() {
+    for echo in [false, true] {
+        // Preset 0 is not part of a normal restore, so nothing else would put it back.
+        // Drop after the switch to the other preset...
+        let mut b = Bench::new(Config::default());
+        b.sim().echo_eq = echo;
+        b.sim().drop_after_eq = Some(1);
+        b.ticks(3);
+        assert!(!b.connected());
+        assert_eq!(b.take_eq_history(), [1]);
+        let state_cmds = |log: Vec<u8>| log.iter().filter(|c| **c == cmd::EQ_STATE_CLASS).count();
+        assert_eq!(
+            state_cmds(b.take_log()),
+            2,
+            "started switching back without a link"
+        );
+        b.ticks(1);
+        assert_eq!(b.take_writes(), []);
+        b.sim().linked = true;
+        b.ticks(5);
+        assert_eq!(b.actor.link, Link::Stable);
+        assert_eq!(b.take_eq_history(), [0], "no second refresh");
+        assert_eq!(b.saved.borrow().eq_preset, 0);
+
+        // ...and in the middle of either switch.
+        for step in [
+            cmd::EQ_BANDS_CLASS,
+            cmd::EQ_META_CLASS,
+            cmd::EQ_COMMIT_CLASS,
+        ] {
+            let mut b = Bench::new(Config::default());
+            b.sim().echo_eq = echo;
+            b.sim().drop_on = Some(step);
+            b.ticks(4);
+            b.sim().linked = true;
+            b.ticks(5);
+            assert_eq!(b.actor.link, Link::Stable);
+            assert_eq!(b.take_eq_history(), [0]);
+            assert_eq!(b.saved.borrow().eq_preset, 0);
+        }
+    }
+}
+
+#[test]
+fn link_blinking_during_the_eq_refresh_ends_on_the_users_preset() {
+    let mut b = Bench::new(Config::default());
+    b.sim().echo_eq = true;
+    b.sim().blink = true;
+    b.sim().drop_after_eq = Some(1);
+    b.ticks(3);
+    assert!(b.connected());
+    assert_eq!(b.take_eq_history(), [1], "the switch back failed");
+    b.ticks(3);
+    assert_eq!(b.take_eq_history(), [0]);
+    assert_eq!(b.saved.borrow().eq_preset, 0);
+}
+
+#[test]
+fn echoed_presets_do_not_change_the_saved_one() {
+    let mut b = Bench::new(config());
+    b.sim().echo_eq = true;
+    b.ticks(10);
+    assert_eq!(b.sim().eq, Some(2));
+    assert_eq!(b.saved.borrow().eq_preset, 2);
+    assert_eq!(b.set_eq(3).unwrap(), SetOutcome::Applied);
+    b.ticks(2);
+    assert_eq!(b.actor.config.eq_preset, 3);
+}
+
+#[test]
+fn eq_button_on_the_headset_is_followed() {
+    let mut b = Bench::stable(config());
+    for preset in [3, 4, 0, 1] {
+        b.sim().press_eq_button(preset);
+    }
+    b.ticks(1);
+    assert_eq!(b.state.borrow().eq_preset, 1);
+    assert_eq!(b.saved.borrow().eq_preset, 1, "saved for the next start");
+    assert_eq!(b.take_writes(), [], "listening only");
+
+    // Pressed just before an unrelated change: its commands read the report first.
+    b.sim().press_eq_button(4);
+    b.set_sidetone(3).unwrap();
+    b.ticks(1);
+    assert_eq!(b.saved.borrow().eq_preset, 4);
+
+    b.take_eq_history();
+    b.outage(20);
+    assert_eq!(b.take_eq_history(), [4, 0, 4]);
+}
+
+#[test]
+fn eq_button_pressed_while_settling_wins_over_the_saved_preset() {
+    let mut b = Bench::new(config());
+    b.ticks(1);
+    b.sim().press_eq_button(3);
+    b.ticks(3);
+    assert_eq!(b.sim().eq, Some(3));
+    assert_eq!(b.saved.borrow().eq_preset, 3);
+}
+
+#[test]
+fn preset_announced_at_power_on_is_not_adopted() {
+    let mut b = Bench::new(config());
+    b.sim().press_eq_button(0);
+    b.ticks(4);
+    assert_eq!(b.sim().eq, Some(2));
+    assert_eq!(b.saved.borrow().eq_preset, 2);
+}
+
+#[test]
+fn eq_refresh_leaves_headsets_without_eq_alone() {
+    let mut b = Bench::new(Config::default());
+    b.sim().unsupported = Some(cmd::EQ_STATE_CLASS);
+    b.ticks(4);
+    assert!(b.connected());
+    assert_eq!(b.actor.restore_at, None);
     b.take_log();
     b.ticks(20);
     assert_eq!(b.take_writes(), []);

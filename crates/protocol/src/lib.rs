@@ -133,6 +133,14 @@ pub mod cmd {
     pub const EQ_COMMIT_ID: u8 = 0x0b;
     pub const EQ_PRESET_COUNT: u8 = 9;
 
+    /// Pushed by the headset when its EQ button is pressed; received only, never sent.
+    ///
+    /// sub=0x02, class=0x60, id=0x06, args=[preset_idx, ...] (the rest as in META).
+    /// Confirmed on the PC dongle: the button cycles through presets 0–4.
+    pub const EQ_BUTTON_CLASS: u8 = 0x60;
+    pub const EQ_BUTTON_ID: u8 = 0x06;
+    pub const PUSH_SUB: u8 = 0x02;
+
     /// Battery level query (confirmed from startup pcap).
     ///
     /// GET: class=0x21, id=0x00, args=[0x00]

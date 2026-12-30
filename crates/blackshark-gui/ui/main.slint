@@ -207,7 +207,9 @@ component MicTab inherits ScrollView {
 component AudioTab inherits ScrollView {
     in property <bool> connected;
     in property <int>  eq-preset;
+    in-out property <bool> eq-refresh;
     callback set-eq(int);
+    callback set-eq-refresh(bool);
 
     VerticalBox {
     width: parent.viewport-width;
@@ -247,6 +249,27 @@ component AudioTab inherits ScrollView {
                 color: Palette.foreground;
                 font-size: 11px;
                 wrap: word-wrap;
+            }
+        }
+    }
+
+    GroupBox {
+        title: "Refresh EQ at Power-On";
+        VerticalBox {
+            spacing: 12px;
+            Text {
+                text: "Switches to another preset and back once each time the headset is powered on. For bass that is missing until the preset is changed.";
+                color: Palette.foreground;
+                font-size: 11px;
+                wrap: word-wrap;
+            }
+            HorizontalBox {
+                spacing: 8px;
+                Text { text: "Enable"; color: Palette.foreground; vertical-alignment: center; }
+                Switch {
+                    checked <=> eq-refresh;
+                    toggled => { set-eq-refresh(self.checked); }
+                }
             }
         }
     }
@@ -569,6 +592,7 @@ export component MainWindow inherits Window {
     in property <int>        battery-pct;
     in property <bool>       charging;
     in property <int>        eq-preset;
+    in-out property <bool>   eq-refresh;
     in property <int>        game-chat-mix;
     in property <int>        sidetone;
     in-out property <bool>   anc-enabled;
@@ -585,6 +609,7 @@ export component MainWindow inherits Window {
 
     // Callbacks → Rust
     callback set-eq(int);
+    callback set-eq-refresh(bool);
     callback set-game-chat-mix(int);
     callback set-sidetone(int);
     callback set-route(int, string);
@@ -653,7 +678,9 @@ export component MainWindow inherits Window {
         if active-tab == 1: AudioTab {
             connected: connected;
             eq-preset: eq-preset;
+            eq-refresh <=> eq-refresh;
             set-eq(p) => { set-eq(p); }
+            set-eq-refresh(en) => { set-eq-refresh(en); }
             horizontal-stretch: 1;
         }
         if active-tab == 2: MicTab {

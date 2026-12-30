@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -77,6 +78,45 @@ const RESTORE_SETTLE: Duration = Duration::from_secs(6);
 const RESTORE_RETRY: Duration = Duration::from_secs(4);
 const RESTORE_ATTEMPTS: u8 = 3;
 
+/// An outage at least this long counts as the headset having been powered off, since it
+/// does not say so itself. Anything shorter is treated as a dropout.
+const POWER_OFF_MIN: Duration = Duration::from_secs(30);
+
+/// How long the EQ refresh stays on the other preset.
+const EQ_REFRESH_PAUSE: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 1 });
+
+/// Notes presses of the headset's EQ button among everything read from the device, so
+/// none is lost to a command that skips it while waiting for its reply.
+struct EqButtonTap {
+    io: Box<dyn HidIo>,
+    /// The latest preset the button selected, until someone takes it.
+    pressed: Rc<Cell<Option<u8>>>,
+}
+
+impl HidIo for EqButtonTap {
+    fn write(&self, data: &[u8]) -> hidapi::HidResult<usize> {
+        self.io.write(data)
+    }
+
+    fn read_timeout(&self, buf: &mut [u8], timeout: i32) -> hidapi::HidResult<usize> {
+        let n = self.io.read_timeout(buf, timeout)?;
+        if let Some(preset) = eq_button_preset(&buf[..n]) {
+            self.pressed.set(Some(preset));
+        }
+        Ok(n)
+    }
+}
+
+/// The preset announced by a report, if it is the headset's EQ button.
+fn eq_button_preset(r: &[u8]) -> Option<u8> {
+    (r.len() == blackshark_protocol::REPORT_LEN
+        && r[10] == cmd::EQ_BUTTON_CLASS
+        && r[11] == cmd::PUSH_SUB
+        && r[12] == cmd::EQ_BUTTON_ID
+        && r[13] < cmd::EQ_PRESET_COUNT)
+        .then(|| r[13])
+}
+
 type OpenFn = Box<dyn FnMut() -> Result<Box<dyn HidIo>>>;
 
 /// Spawn the HID actor on a dedicated OS thread.
@@ -86,13 +126,13 @@ type OpenFn = Box<dyn FnMut() -> Result<Box<dyn HidIo>>>;
 pub fn spawn(
     mut rx: mpsc::Receiver<HidCommand>,
     state_tx: watch::Sender<SharedState>,
-    initial_config: Config,
+    config_tx: watch::Sender<Config>,
 ) {
     std::thread::Builder::new()
         .name("hid-actor".into())
         .spawn(move || {
             let open = Box::new(|| Ok(Box::new(device::open()?) as Box<dyn HidIo>));
-            let mut actor = Actor::new(open, state_tx, initial_config);
+            let mut actor = Actor::new(open, state_tx, config_tx);
             while let Some(cmd) = rx.blocking_recv() {
                 actor.handle(cmd, Instant::now());
             }
@@ -116,6 +156,8 @@ struct Actor {
     open_err_logged: bool,
     dev: Option<Box<dyn HidIo>>,
     state_tx: watch::Sender<SharedState>,
+    /// The saved config, for changes made on the headset itself.
+    config_tx: watch::Sender<Config>,
     /// What the user last chose, including settings held while the link was down.
     config: Config,
     link: Link,
@@ -129,16 +171,29 @@ struct Actor {
     /// The headset may hold a half-written EQ or miss a held change, so the next restore
     /// must send the preset even if it is 0 (normally left alone).
     eq_pending: bool,
+    eq_pressed: Rc<Cell<Option<u8>>>,
+    /// The other preset of an EQ refresh, until the headset is back on the user's.
+    eq_detour: Option<u8>,
+    /// When the link was lost; `None` until the first outage.
+    down_since: Option<Instant>,
+    /// The headset was powered on and still needs its EQ refresh.
+    refresh_due: bool,
 }
 
 impl Actor {
-    fn new(open: OpenFn, state_tx: watch::Sender<SharedState>, config: Config) -> Self {
+    fn new(
+        open: OpenFn,
+        state_tx: watch::Sender<SharedState>,
+        config_tx: watch::Sender<Config>,
+    ) -> Self {
+        let config = config_tx.borrow().clone();
         let now = Instant::now();
         Self {
             open,
             open_err_logged: false,
             dev: None,
             state_tx,
+            config_tx,
             config,
             link: Link::Down,
             now,
@@ -147,6 +202,10 @@ impl Actor {
             restore_at: None,
             restore_left: 0,
             eq_pending: false,
+            eq_pressed: Rc::default(),
+            eq_detour: None,
+            down_since: None,
+            refresh_due: false,
         }
     }
 
@@ -247,6 +306,9 @@ impl Actor {
             Some(Ok(n)) if n > 0 && self.link == Link::Down => self.next_check = self.now,
             Some(Ok(_)) => {}
         }
+        if self.link != Link::Down {
+            self.follow_eq_button();
+        }
 
         let restore_due = self.restore_at.is_some_and(|at| self.now >= at);
         let settling = matches!(self.link, Link::Settling { .. });
@@ -274,7 +336,10 @@ impl Actor {
             Ok(d) => {
                 self.open_err_logged = false;
                 info!("dongle opened, waiting for wireless link");
-                self.dev = Some(d);
+                self.dev = Some(Box::new(EqButtonTap {
+                    io: d,
+                    pressed: self.eq_pressed.clone(),
+                }));
                 self.misses = 0;
                 // Probe the new handle now; the old schedule may be a minute away.
                 self.next_check = self.now;
@@ -313,6 +378,24 @@ impl Actor {
                 info!(
                     delay_secs = RESTORE_SETTLE.as_secs(),
                     "holding settings until the link has settled"
+                );
+                if let Some(preset) = self.eq_pressed.take() {
+                    // Could be the headset announcing its power-on default.
+                    info!(preset, "ignoring EQ preset announced while connecting");
+                }
+                let outage = self.down_since.map(|t| self.now - t);
+                if outage.is_none_or(|o| o >= POWER_OFF_MIN) {
+                    self.refresh_due = true;
+                }
+                info!(
+                    outage_secs = outage.map(|o| o.as_secs()),
+                    eq_refresh = self.refresh_due,
+                    "{}",
+                    if self.refresh_due {
+                        "treating this as a headset power-on"
+                    } else {
+                        "treating this as the end of a dropout"
+                    }
                 );
                 self.link = Link::Settling { since: self.now };
                 self.state_tx.send_modify(|s| s.firmware_version = firmware);
@@ -358,6 +441,7 @@ impl Actor {
         self.state_tx.send_modify(|s| s.connected = false);
         if was_up {
             self.misses = 0;
+            self.down_since = Some(self.now);
             warn!("headset disconnected: {e:#}; holding settings until the link is stable again");
         } else {
             self.misses += 1;
@@ -447,10 +531,84 @@ impl Actor {
             self.schedule_restore(RESTORE_RETRY);
             result = Ok(SetOutcome::Held);
         }
-        if let Ok(outcome) = &result {
-            self.eq_pending = *outcome == SetOutcome::Held;
+        match &result {
+            Ok(SetOutcome::Applied) => {
+                self.eq_pending = false;
+                self.eq_written();
+            }
+            Ok(SetOutcome::Held) => {
+                self.eq_pending = true;
+                self.eq_pressed.set(None); // older than this change
+            }
+            Err(_) => {}
         }
         result
+    }
+
+    /// Forget button presses from before an EQ write; the write replaced them.
+    fn eq_written(&mut self) {
+        self.eq_pressed.set(None);
+        self.eq_detour = None;
+    }
+
+    /// Adopt a preset picked with the button on the headset, so it is what gets restored.
+    fn follow_eq_button(&mut self) {
+        let Some(preset) = self.eq_pressed.take() else {
+            return;
+        };
+        if self.eq_detour == Some(preset) {
+            debug!(preset, "ignoring the echo of an interrupted EQ refresh");
+            return;
+        }
+        self.eq_pending = false;
+        self.eq_detour = None;
+        self.state_tx.send_modify(|s| s.eq_preset = preset);
+        if self.config.eq_preset != preset {
+            info!(preset, "EQ preset changed on the headset");
+            self.config.eq_preset = preset;
+            self.config_tx.send_modify(|c| c.eq_preset = preset);
+        }
+    }
+
+    /// Switch to another preset and back, once per headset power-on. If the link drops in
+    /// between, the restore after it only puts the user's preset back.
+    fn refresh_eq(&mut self) {
+        self.refresh_due = false;
+        if !self.config_tx.borrow().eq_refresh {
+            info!("EQ refresh at power-on is turned off");
+            return;
+        }
+        let preset = self.config.eq_preset;
+        let other = if preset == 0 { 1 } else { 0 };
+        info!(preset, other, "refreshing EQ: other preset, then back");
+
+        let touched = Cell::new(false);
+        self.eq_detour = Some(other);
+        let sent = self.restore_one("eq (refresh)", |d| set_eq_preset(d, other, &touched));
+        if !touched.get() {
+            // Nothing changed on the headset: it has no EQ, or the link dropped just now.
+            self.eq_detour = None;
+            self.refresh_due = self.link != Link::Stable;
+            return;
+        }
+        self.eq_pending = true;
+        if sent {
+            std::thread::sleep(EQ_REFRESH_PAUSE);
+            let _ = self.poll_battery();
+        }
+        if self.restore_one("eq", |d| set_eq_preset(d, preset, &Cell::new(false))) {
+            self.eq_pending = false;
+            self.eq_written();
+            self.state_tx.send_modify(|s| s.eq_preset = preset);
+            info!(preset, "EQ refreshed");
+        } else if self.link == Link::Stable {
+            self.schedule_restore(RESTORE_RETRY);
+        } else {
+            warn!(
+                preset,
+                "link lost during the EQ refresh; the preset is sent again once it is stable"
+            );
+        }
     }
 
     /// Restore the config after `delay`, with a fresh set of attempts.
@@ -480,6 +638,7 @@ impl Actor {
             let sent = self.restore_one("eq", |d| set_eq_preset(d, c.eq_preset, &Cell::new(false)));
             self.eq_pending = !sent;
             if sent {
+                self.eq_written();
                 self.state_tx.send_modify(|s| s.eq_preset = c.eq_preset);
             }
         }
@@ -493,6 +652,9 @@ impl Actor {
             warn!("link lost during the restore; starting over once it is stable");
         } else if matched && !self.eq_pending {
             info!("config restored to the headset");
+            if self.refresh_due {
+                self.refresh_eq();
+            }
         } else if self.restore_left > 1 {
             self.restore_left -= 1;
             self.restore_at = Some(self.now + RESTORE_RETRY);
@@ -501,6 +663,7 @@ impl Actor {
                 "config did not take on the headset; retrying"
             );
         } else {
+            self.refresh_due = false;
             warn!(
                 "could not confirm the config on the device after {RESTORE_ATTEMPTS} attempts; \
                  giving up until the next reconnect or change"

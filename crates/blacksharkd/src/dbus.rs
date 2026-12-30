@@ -173,6 +173,17 @@ impl HeadsetInterface {
         self.state_rx.borrow().firmware_version.clone()
     }
 
+    /// Whether to switch the EQ to another preset and back at headset power-on.
+    #[zbus(property)]
+    async fn eq_refresh(&self) -> bool {
+        self.config_tx.borrow().eq_refresh
+    }
+
+    #[zbus(property)]
+    async fn set_eq_refresh(&self, enabled: bool) {
+        self.config_tx.send_modify(|c| c.eq_refresh = enabled);
+    }
+
     /// Emitted when the battery level changes.
     #[zbus(signal)]
     pub async fn battery_changed(
