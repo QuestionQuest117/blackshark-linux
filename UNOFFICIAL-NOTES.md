@@ -4,8 +4,9 @@ An unofficial test build of [blackshark-linux](https://github.com/RiskRunner0/bl
 official 0.1.9. It is not made or supported by the upstream project, so please report problems with it on this fork
 and not there.
 
-Tested on a BlackShark V3 Pro for PC (NiKo Edition, firmware 1.4.4) with its 2.4 GHz dongle, on Fedora KDE with
-Wayland and PipeWire. Other headsets and desktops are untested.
+The previous version, 0.1.8+unofficial.1, was tested on a BlackShark V3 Pro for PC (NiKo Edition, firmware 1.4.4)
+with its 2.4 GHz dongle, on Fedora KDE with Wayland and PipeWire. This one has only been tested with a simulated
+headset so far. Other headsets and desktops are untested.
 
 ## Install
 
