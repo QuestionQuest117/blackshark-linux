@@ -470,3 +470,26 @@ fn ignored_command_is_not_taken_for_a_dropout() {
     b.ticks(20);
     assert_eq!(b.take_writes(), []);
 }
+
+#[test]
+fn a_change_made_on_the_headset_is_not_undone_by_another_setting() {
+    let mut b = Bench::stable(config());
+    b.sim().anc = [0, 4]; // turned off on the headset
+    b.set_sidetone(9).unwrap();
+    b.actor.handle(HidCommand::VerifyConfig, b.now);
+    b.ticks(3);
+    assert_eq!(b.sim().sidetone, 9);
+    assert_eq!(b.sim().anc, [0, 4]);
+    assert!(!b.state.borrow().anc_enabled, "shown as it is");
+}
+
+#[test]
+fn a_change_the_headset_did_not_keep_is_sent_again() {
+    let mut b = Bench::stable(config());
+    b.sim().ignore_writes = true;
+    b.set_sidetone(9).unwrap();
+    b.actor.handle(HidCommand::VerifyConfig, b.now);
+    b.sim().ignore_writes = false;
+    b.ticks(1);
+    assert_eq!(b.sim().sidetone, 9);
+}
