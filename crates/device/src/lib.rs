@@ -10,6 +10,7 @@ use blackshark_protocol::{Report, ResponseStatus, REPORT_LEN};
 pub trait HidIo {
     fn write(&self, data: &[u8]) -> HidResult<usize>;
     fn read_timeout(&self, buf: &mut [u8], timeout: i32) -> HidResult<usize>;
+    fn product_id(&self) -> HidResult<u16>;
 }
 
 impl HidIo for HidDevice {
@@ -20,15 +21,21 @@ impl HidIo for HidDevice {
     fn read_timeout(&self, buf: &mut [u8], timeout: i32) -> HidResult<usize> {
         HidDevice::read_timeout(self, buf, timeout)
     }
+
+    fn product_id(&self) -> HidResult<u16> {
+        Ok(self.get_device_info()?.product_id())
+    }
 }
 
 const VID: u16 = 0x1532;
 
+pub const PID_V2_HS: u16 = 0x0565;
+
 /// Supported dongles as (USB product ID: u16, proprietary control interface: u8).
 const DEVICES: [(u16, u8); 3] = [
-    (0x0577, 5), // BlackShark V3 Pro
-    (0x0a55, 5), // BlackShark V3 Pro for Xbox
-    (0x0565, 3), // BlackShark V2 HS
+    (0x0577, 5),    // BlackShark V3 Pro
+    (0x0a55, 5),    // BlackShark V3 Pro for Xbox
+    (PID_V2_HS, 3), // BlackShark V2 HS
 ];
 
 /// Open the BlackShark HID device.

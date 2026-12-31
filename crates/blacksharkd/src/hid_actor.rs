@@ -105,6 +105,10 @@ impl HidIo for EqButtonTap {
         }
         Ok(n)
     }
+
+    fn product_id(&self) -> hidapi::HidResult<u16> {
+        self.io.product_id()
+    }
 }
 
 /// The preset announced by a report, if it is the headset's EQ button.
@@ -133,11 +137,24 @@ pub fn spawn(
         .spawn(move || {
             let open = Box::new(|| Ok(Box::new(device::open()?) as Box<dyn HidIo>));
             let mut actor = Actor::new(open, state_tx, config_tx);
+            let (start, start_uptime) = (Instant::now(), uptime());
             while let Some(cmd) = rx.blocking_recv() {
-                actor.handle(cmd, Instant::now());
+                // `Instant` stands still while the computer sleeps; the uptime does not.
+                let now = match (start_uptime, uptime()) {
+                    (Some(a), Some(b)) => start + b.saturating_sub(a),
+                    _ => Instant::now(),
+                };
+                actor.handle(cmd, now);
             }
         })
         .expect("failed to spawn hid-actor thread");
+}
+
+/// Time since boot, including time spent asleep.
+fn uptime() -> Option<Duration> {
+    let text = std::fs::read_to_string("/proc/uptime").ok()?;
+    let secs = text.split_whitespace().next()?.parse().ok()?;
+    Duration::try_from_secs_f64(secs).ok()
 }
 
 /// The wireless link as seen through battery reads. Settings are only written in `Stable`.
@@ -163,11 +180,14 @@ struct Actor {
     link: Link,
     /// Time of the command being handled.
     now: Instant,
+    last_tick: Instant,
     next_check: Instant,
     /// Failed checks since the link was last up.
     misses: u32,
     restore_at: Option<Instant>,
     restore_left: u8,
+    /// Settings written since they were last read back.
+    unverified: Vec<&'static str>,
     /// The headset may hold a half-written EQ or miss a held change, so the next restore
     /// must send the preset even if it is 0 (normally left alone).
     eq_pending: bool,
@@ -197,10 +217,12 @@ impl Actor {
             config,
             link: Link::Down,
             now,
+            last_tick: now,
             next_check: now,
             misses: 0,
             restore_at: None,
             restore_left: 0,
+            unverified: Vec::new(),
             eq_pending: false,
             eq_pressed: Rc::default(),
             eq_detour: None,
@@ -282,11 +304,13 @@ impl Actor {
 
             HidCommand::VerifyConfig => {
                 // A pending restore verifies the config itself.
-                if self.link == Link::Stable
-                    && self.restore_at.is_none()
-                    && !self.sync_from_device()
-                    && self.link == Link::Stable
-                {
+                if self.link != Link::Stable || self.restore_at.is_some() {
+                    return;
+                }
+                // Only what we wrote: the rest may have been changed on the headset itself.
+                let written = std::mem::take(&mut self.unverified);
+                let matched = self.sync_from_device(&written);
+                if !matched && !written.is_empty() && self.link == Link::Stable {
                     warn!("the headset did not keep the new settings; restoring them");
                     self.schedule_restore(RESTORE_RETRY);
                 }
@@ -295,6 +319,16 @@ impl Actor {
     }
 
     fn tick(&mut self) {
+        let last_tick = std::mem::replace(&mut self.last_tick, self.now);
+        if self.now - last_tick >= POWER_OFF_MIN && self.link != Link::Down {
+            // Whatever the headset did in the meantime went unseen.
+            info!("the computer was asleep, checking the link again");
+            self.link = Link::Down;
+            self.restore_at = None;
+            self.misses = 0;
+            self.down_since = Some(last_tick);
+            self.next_check = self.now;
+        }
         if self.dev.is_none() {
             self.try_open();
         }
@@ -490,7 +524,7 @@ impl Actor {
     /// is not stable or drops during the write.
     fn set(
         &mut self,
-        name: &str,
+        name: &'static str,
         write: impl FnOnce(&dyn HidIo) -> Result<()>,
         update_config: impl FnOnce(&mut Config),
         update_state: impl FnOnce(&mut SharedState),
@@ -500,6 +534,7 @@ impl Actor {
             match self.exchange(write) {
                 Ok(()) => {
                     info!("set_{name} ok");
+                    self.unverified.push(name);
                     update_config(&mut self.config);
                     self.state_tx.send_modify(update_state);
                     return Ok(SetOutcome::Applied);
@@ -578,6 +613,10 @@ impl Actor {
             info!("EQ refresh at power-on is turned off");
             return;
         }
+        if let Some(Ok(device::PID_V2_HS)) = self.dev.as_ref().map(|d| d.product_id()) {
+            info!("no EQ refresh: only the V3 Pro is known to need it");
+            return;
+        }
         let preset = self.config.eq_preset;
         let other = if preset == 0 { 1 } else { 0 };
         info!(preset, other, "refreshing EQ: other preset, then back");
@@ -646,7 +685,8 @@ impl Actor {
         self.restore_one("power_savings", |d| {
             set_power_savings(d, c.power_savings_minutes)
         });
-        let matched = self.sync_from_device();
+        self.unverified.clear();
+        let matched = self.sync_from_device(&["sidetone", "anc", "power_savings"]);
 
         if self.link != Link::Stable {
             warn!("link lost during the restore; starting over once it is stable");
@@ -696,9 +736,9 @@ impl Actor {
 
     /// Read sidetone, ANC and auto power-off back from the headset and publish them,
     /// so D-Bus/`status` show what the device actually has rather than what we sent.
-    /// Warns when a value differs from the config. Returns `false` then, or when nothing
-    /// could be read, so the caller can retry a restore that did not take.
-    fn sync_from_device(&mut self) -> bool {
+    /// Warns when one of the `check`ed values differs from the config. Returns `false` then,
+    /// or when nothing could be read, so the caller can retry a restore that did not take.
+    fn sync_from_device(&mut self, check: &[&str]) -> bool {
         let sidetone = self.read_back("sidetone", query_sidetone);
         let anc = self.read_back("anc", query_anc);
         let power_off = self.read_back("auto power-off", query_power_savings);
@@ -708,18 +748,22 @@ impl Actor {
         // Reading nothing back verifies nothing. A single unreadable value is fine:
         // some headsets lack a feature (e.g. no ANC on the V2 X HyperSpeed).
         let mut matched = sidetone.is_some() || anc.is_some() || power_off.is_some();
-        if sidetone.is_some_and(|v| v != expected.sidetone) {
+        if check.contains(&"sidetone") && sidetone.is_some_and(|v| v != expected.sidetone) {
             warn!(device = ?sidetone, config = expected.sidetone, "sidetone on device differs from config");
             matched = false;
         }
-        if anc.is_some_and(|(on, lvl)| {
-            on != expected.anc_enabled || (on && lvl != expected.anc_level)
-        }) {
+        if check.contains(&"anc")
+            && anc.is_some_and(|(on, lvl)| {
+                on != expected.anc_enabled || (on && lvl != expected.anc_level)
+            })
+        {
             warn!(device = ?anc, config_enabled = expected.anc_enabled, config_level = expected.anc_level,
                   "ANC on device differs from config");
             matched = false;
         }
-        if power_off.is_some_and(|v| v != expected.power_savings_minutes) {
+        if check.contains(&"power_savings")
+            && power_off.is_some_and(|v| v != expected.power_savings_minutes)
+        {
             warn!(device = ?power_off, config = expected.power_savings_minutes,
                   "auto power-off on device differs from config");
             matched = false;
