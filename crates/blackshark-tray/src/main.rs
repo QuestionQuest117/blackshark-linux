@@ -1,9 +1,9 @@
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
-use blackshark_client::{HeadsetProxy, EQ_PRESET_NAMES};
-use ksni::{self, menu::*, Icon, Tray, TrayMethods};
-use zbus::{fdo::RequestNameFlags, Connection};
+use blackshark_client::{launch, service, HeadsetProxy, EQ_PRESET_NAMES};
+use ksni::{self, menu::*, Icon, OfflineReason, Tray, TrayMethods};
+use zbus::Connection;
 
 #[derive(Clone, Debug)]
 struct HeadsetState {
@@ -57,36 +57,21 @@ impl Tray for BlacksharkTray {
         vec![]
     }
 
-    fn title(&self) -> String {
-        "BlackShark V3 Pro".into()
+    /// Left click.
+    fn activate(&mut self, _x: i32, _y: i32) {
+        self.open_settings();
     }
 
-    fn watcher_online(&self) {
-        eprintln!("blackshark-tray: system tray found, showing the icon");
-    }
-
-    fn watcher_offline(&self, _reason: ksni::OfflineReason) -> bool {
-        eprintln!("blackshark-tray: no system tray (yet), waiting for one");
+    fn watcher_offline(&self, reason: OfflineReason) -> bool {
+        eprintln!(
+            "blackshark-tray: no system tray available yet ({reason:?}); the icon appears \
+             once there is one. GNOME needs the AppIndicator extension."
+        );
         true
     }
 
-    /// Left click: open the GUI. It shows the running one if there is one.
-    fn activate(&mut self, _x: i32, _y: i32) {
-        self.rt.spawn(async {
-            // Installed next to the tray; ~/.local/bin is not always on PATH.
-            let gui = std::env::current_exe()
-                .map(|exe| exe.with_file_name("blackshark-gui"))
-                .ok()
-                .filter(|path| path.exists())
-                .unwrap_or_else(|| "blackshark-gui".into());
-            let result = tokio::process::Command::new(&gui)
-                .process_group(0)
-                .status()
-                .await;
-            if let Err(e) = result {
-                eprintln!("blackshark-tray: cannot start {}: {e}", gui.display());
-            }
-        });
+    fn title(&self) -> String {
+        "BlackShark V3 Pro".into()
     }
 
     fn tool_tip(&self) -> ksni::ToolTip {
@@ -119,6 +104,11 @@ impl Tray for BlacksharkTray {
             MenuItem::Standard(StandardItem {
                 label: battery_label,
                 enabled: false,
+                ..Default::default()
+            }),
+            MenuItem::Standard(StandardItem {
+                label: "Open settings".into(),
+                activate: Box::new(|tray: &mut Self| tray.open_settings()),
                 ..Default::default()
             }),
             MenuItem::Separator,
@@ -309,44 +299,17 @@ impl Tray for BlacksharkTray {
                 MenuItem::Separator,
                 MenuItem::Standard(StandardItem {
                     label: "Start".into(),
-                    activate: Box::new(|tray: &mut Self| {
-                        let state = tray.state.clone();
-                        tray.rt.spawn(async move {
-                            let _ = tokio::process::Command::new("systemctl")
-                                .args(["--user", "start", "blacksharkd"])
-                                .status()
-                                .await;
-                            state.lock().unwrap().daemon_status = fetch_daemon_status().await;
-                        });
-                    }),
+                    activate: Box::new(|tray: &mut Self| tray.control_daemon("start")),
                     ..Default::default()
                 }),
                 MenuItem::Standard(StandardItem {
                     label: "Stop".into(),
-                    activate: Box::new(|tray: &mut Self| {
-                        let state = tray.state.clone();
-                        tray.rt.spawn(async move {
-                            let _ = tokio::process::Command::new("systemctl")
-                                .args(["--user", "stop", "blacksharkd"])
-                                .status()
-                                .await;
-                            state.lock().unwrap().daemon_status = fetch_daemon_status().await;
-                        });
-                    }),
+                    activate: Box::new(|tray: &mut Self| tray.control_daemon("stop")),
                     ..Default::default()
                 }),
                 MenuItem::Standard(StandardItem {
                     label: "Restart".into(),
-                    activate: Box::new(|tray: &mut Self| {
-                        let state = tray.state.clone();
-                        tray.rt.spawn(async move {
-                            let _ = tokio::process::Command::new("systemctl")
-                                .args(["--user", "restart", "blacksharkd"])
-                                .status()
-                                .await;
-                            state.lock().unwrap().daemon_status = fetch_daemon_status().await;
-                        });
-                    }),
+                    activate: Box::new(|tray: &mut Self| tray.control_daemon("restart")),
                     ..Default::default()
                 }),
             ],
@@ -375,25 +338,77 @@ impl Tray for BlacksharkTray {
     }
 }
 
-/// Close the GUI if it is open. The daemon keeps running.
+impl BlacksharkTray {
+    /// Open the settings app, or bring its window up if it is already open.
+    fn open_settings(&self) {
+        let token = activation_token();
+        let conn = self.conn.clone();
+        self.rt.spawn(async move {
+            if let Err(e) = launch::start(launch::GUI_BIN, token.as_deref()).await {
+                notify_error(&conn, &e).await;
+            }
+        });
+    }
+
+    /// Run a daemon action, refresh the status, and notify the user if it failed.
+    fn control_daemon(&self, action: &'static str) {
+        let state = self.state.clone();
+        let conn = self.conn.clone();
+        self.rt.spawn(async move {
+            let result = service::control(action).await;
+            let status = service::status().await;
+            state.lock().unwrap().daemon_status = status;
+            if let Err(e) = result {
+                notify_error(&conn, &e).await;
+            }
+        });
+    }
+}
+
+/// Close the settings app if it is open. The daemon keeps running.
 async fn close_gui(conn: &Connection) {
-    let name = "net.blackshark1.Gui";
-    let quit = conn.call_method(Some(name), "/net/blackshark1/Gui", Some(name), "Quit", &());
+    let quit = async { launch::GuiProxy::new(conn).await?.quit().await };
     // An error only means that it is not open.
     let _ = tokio::time::timeout(std::time::Duration::from_secs(1), quit).await;
 }
 
-async fn fetch_daemon_status() -> String {
-    let out = tokio::process::Command::new("systemctl")
-        .args(["--user", "is-active", "blacksharkd"])
-        .output()
+/// The token for the click being handled. It can arrive just after the click itself, so
+/// wait for it briefly; not every desktop sends one.
+fn activation_token() -> Option<String> {
+    for _ in 0..20 {
+        if let Some(token) = ksni::current_xdg_activation_token() {
+            return Some(token);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    None
+}
+
+/// Show an error as a desktop notification: the tray has no window of its own.
+async fn notify_error(conn: &Connection, message: &str) {
+    eprintln!("blackshark-tray: {message}");
+    let hints: std::collections::HashMap<&str, zbus::Variant> = Default::default();
+    let actions: [&str; 0] = [];
+    let result = conn
+        .call_method(
+            Some("org.freedesktop.Notifications"),
+            "/org/freedesktop/Notifications",
+            Some("org.freedesktop.Notifications"),
+            "Notify",
+            &(
+                "BlackShark",
+                0u32,
+                "audio-headset",
+                "BlackShark",
+                message,
+                actions.as_slice(),
+                hints,
+                -1i32,
+            ),
+        )
         .await;
-    match out {
-        Ok(o) => String::from_utf8(o.stdout)
-            .unwrap_or_default()
-            .trim()
-            .to_owned(),
-        Err(_) => "unknown".to_owned(),
+    if let Err(e) = result {
+        eprintln!("blackshark-tray: could not show a notification: {e}");
     }
 }
 
@@ -404,21 +419,14 @@ async fn fetch_daemon_status() -> String {
 #[tokio::main]
 async fn main() -> Result<()> {
     let conn = Connection::session().await?;
-    // Only one icon, even if the tray is set to start at login in more than one place.
-    match conn
-        .request_name_with_flags("net.blackshark1.Tray", RequestNameFlags::DO_NOT_QUEUE)
-        .await
-    {
-        Err(zbus::Error::NameTaken) => {
-            eprintln!("blackshark-tray: already running");
-            return Ok(());
-        }
-        result => result?,
-    };
+    if !launch::claim_name(&conn, launch::TRAY_NAME).await? {
+        println!("blackshark-tray is already running");
+        return Ok(());
+    }
     let state = Arc::new(Mutex::new(HeadsetState::default()));
 
     // Load initial daemon status.
-    state.lock().unwrap().daemon_status = fetch_daemon_status().await;
+    state.lock().unwrap().daemon_status = service::status().await;
 
     // Load initial state from daemon — fetch all values before locking.
     if let Ok(proxy) = HeadsetProxy::new(&conn).await {
@@ -455,7 +463,7 @@ async fn main() -> Result<()> {
         conn: conn.clone(),
         rt: tokio::runtime::Handle::current(),
     }
-    // At login the tray may start before the panel does; wait for it instead of failing.
+    // At login the tray can start before the panel does; wait for it instead of exiting.
     .assume_sni_available(true)
     .spawn()
     .await?;
@@ -468,7 +476,7 @@ async fn main() -> Result<()> {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
             loop {
                 interval.tick().await;
-                let status = fetch_daemon_status().await;
+                let status = service::status().await;
                 state3.lock().unwrap().daemon_status = status;
                 handle3.update(|_| {}).await;
             }

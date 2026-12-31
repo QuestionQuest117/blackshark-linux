@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 
 const ENTRY: &str = include_str!("../../../pkg/blackshark-tray.desktop");
 
-/// `~/.config/autostart/blackshark-tray.desktop`, the same file the README used to suggest.
+/// `~/.config/autostart/blackshark-tray.desktop`, the same file install.sh creates.
 fn entry_path() -> Result<PathBuf> {
     let config = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
