@@ -1,8 +1,31 @@
 # 0.1.8+unofficial.1
 
-An unofficial build of [blackshark-linux](https://github.com/RiskRunner0/blackshark-linux), based on the
-official 0.1.8. Tested on a BlackShark V3 Pro for PC (NiKo Edition, firmware 1.4.4) with its 2.4 GHz dongle, on
-Fedora KDE with Wayland and PipeWire.
+An unofficial test build of [blackshark-linux](https://github.com/RiskRunner0/blackshark-linux), based on the
+official 0.1.8. It is not made or supported by the upstream project, so please report problems with it on this fork
+and not there.
+
+Tested on a BlackShark V3 Pro for PC (NiKo Edition, firmware 1.4.4) with its 2.4 GHz dongle, on Fedora KDE with
+Wayland and PipeWire. Other headsets and desktops are untested.
+
+## Install
+
+Needs 64-bit x86 Linux with systemd and glibc 2.39 or newer (Ubuntu 24.04, Fedora 40, Debian 13). It installs over
+an official version and keeps your settings. Quit the tray and close the GUI first, then:
+
+```bash
+tar xzf blackshark-ctl-0.1.8-unofficial.1-x86_64.tar.gz
+cd blackshark-ctl-0.1.8-unofficial.1-x86_64
+./install.sh
+```
+
+The installer asks for your password once, for the rule that lets your user access the dongle. On a first install,
+replug the dongle afterwards.
+
+## Go back
+
+In the GUI's Advanced tab, undo the Game and Chat outputs and turn off starting the tray at login, if you used them.
+Then run `./uninstall.sh` from the same folder, or install the
+[official 0.1.8](https://github.com/RiskRunner0/blackshark-linux/releases/tag/v0.1.8) over it.
 
 ## Fixed
 
@@ -41,3 +64,14 @@ Fedora KDE with Wayland and PipeWire.
   Game and Chat setup is offered for the PC version only.
 - EQ slots 5-8 (`blackshark-ctl eq`) are untested.
 - GNOME needs a tray extension such as AppIndicator, which may open the GUI on a double-click instead.
+
+## Credits
+
+- RiskRunner0 and contributors, for blackshark-linux itself.
+- João (Numbers-iwnl), for finding that the headset discards settings sent right after it connects, and for the
+  original fix: restore them later, check them and retry. The dropout handling here is built on it.
+- Upstream has that fix and a follow-up to it on the branch `claude/project-thread-8cw6yd`, not merged when this was
+  built. Both commits are included here with their authorship.
+- The other changes were written with Claude Code and tested on the headset by the owner of this fork.
+
+Licensed under the GPL-3.0, like the original. The source is the `unofficial` branch of this fork.
