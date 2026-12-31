@@ -168,6 +168,8 @@ struct Actor {
     misses: u32,
     restore_at: Option<Instant>,
     restore_left: u8,
+    /// Settings written since they were last read back.
+    unverified: Vec<&'static str>,
     /// The headset may hold a half-written EQ or miss a held change, so the next restore
     /// must send the preset even if it is 0 (normally left alone).
     eq_pending: bool,
@@ -201,6 +203,7 @@ impl Actor {
             misses: 0,
             restore_at: None,
             restore_left: 0,
+            unverified: Vec::new(),
             eq_pending: false,
             eq_pressed: Rc::default(),
             eq_detour: None,
@@ -282,11 +285,13 @@ impl Actor {
 
             HidCommand::VerifyConfig => {
                 // A pending restore verifies the config itself.
-                if self.link == Link::Stable
-                    && self.restore_at.is_none()
-                    && !self.sync_from_device()
-                    && self.link == Link::Stable
-                {
+                if self.link != Link::Stable || self.restore_at.is_some() {
+                    return;
+                }
+                // Only what we wrote: the rest may have been changed on the headset itself.
+                let written = std::mem::take(&mut self.unverified);
+                let matched = self.sync_from_device(&written);
+                if !matched && !written.is_empty() && self.link == Link::Stable {
                     warn!("the headset did not keep the new settings; restoring them");
                     self.schedule_restore(RESTORE_RETRY);
                 }
@@ -490,7 +495,7 @@ impl Actor {
     /// is not stable or drops during the write.
     fn set(
         &mut self,
-        name: &str,
+        name: &'static str,
         write: impl FnOnce(&dyn HidIo) -> Result<()>,
         update_config: impl FnOnce(&mut Config),
         update_state: impl FnOnce(&mut SharedState),
@@ -500,6 +505,7 @@ impl Actor {
             match self.exchange(write) {
                 Ok(()) => {
                     info!("set_{name} ok");
+                    self.unverified.push(name);
                     update_config(&mut self.config);
                     self.state_tx.send_modify(update_state);
                     return Ok(SetOutcome::Applied);
@@ -646,7 +652,8 @@ impl Actor {
         self.restore_one("power_savings", |d| {
             set_power_savings(d, c.power_savings_minutes)
         });
-        let matched = self.sync_from_device();
+        self.unverified.clear();
+        let matched = self.sync_from_device(&["sidetone", "anc", "power_savings"]);
 
         if self.link != Link::Stable {
             warn!("link lost during the restore; starting over once it is stable");
@@ -696,9 +703,9 @@ impl Actor {
 
     /// Read sidetone, ANC and auto power-off back from the headset and publish them,
     /// so D-Bus/`status` show what the device actually has rather than what we sent.
-    /// Warns when a value differs from the config. Returns `false` then, or when nothing
-    /// could be read, so the caller can retry a restore that did not take.
-    fn sync_from_device(&mut self) -> bool {
+    /// Warns when one of the `check`ed values differs from the config. Returns `false` then,
+    /// or when nothing could be read, so the caller can retry a restore that did not take.
+    fn sync_from_device(&mut self, check: &[&str]) -> bool {
         let sidetone = self.read_back("sidetone", query_sidetone);
         let anc = self.read_back("anc", query_anc);
         let power_off = self.read_back("auto power-off", query_power_savings);
@@ -708,18 +715,22 @@ impl Actor {
         // Reading nothing back verifies nothing. A single unreadable value is fine:
         // some headsets lack a feature (e.g. no ANC on the V2 X HyperSpeed).
         let mut matched = sidetone.is_some() || anc.is_some() || power_off.is_some();
-        if sidetone.is_some_and(|v| v != expected.sidetone) {
+        if check.contains(&"sidetone") && sidetone.is_some_and(|v| v != expected.sidetone) {
             warn!(device = ?sidetone, config = expected.sidetone, "sidetone on device differs from config");
             matched = false;
         }
-        if anc.is_some_and(|(on, lvl)| {
-            on != expected.anc_enabled || (on && lvl != expected.anc_level)
-        }) {
+        if check.contains(&"anc")
+            && anc.is_some_and(|(on, lvl)| {
+                on != expected.anc_enabled || (on && lvl != expected.anc_level)
+            })
+        {
             warn!(device = ?anc, config_enabled = expected.anc_enabled, config_level = expected.anc_level,
                   "ANC on device differs from config");
             matched = false;
         }
-        if power_off.is_some_and(|v| v != expected.power_savings_minutes) {
+        if check.contains(&"power_savings")
+            && power_off.is_some_and(|v| v != expected.power_savings_minutes)
+        {
             warn!(device = ?power_off, config = expected.power_savings_minutes,
                   "auto power-off on device differs from config");
             matched = false;
