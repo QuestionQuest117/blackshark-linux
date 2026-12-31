@@ -105,6 +105,10 @@ impl HidIo for EqButtonTap {
         }
         Ok(n)
     }
+
+    fn product_id(&self) -> hidapi::HidResult<u16> {
+        self.io.product_id()
+    }
 }
 
 /// The preset announced by a report, if it is the headset's EQ button.
@@ -133,11 +137,24 @@ pub fn spawn(
         .spawn(move || {
             let open = Box::new(|| Ok(Box::new(device::open()?) as Box<dyn HidIo>));
             let mut actor = Actor::new(open, state_tx, config_tx);
+            let (start, start_uptime) = (Instant::now(), uptime());
             while let Some(cmd) = rx.blocking_recv() {
-                actor.handle(cmd, Instant::now());
+                // `Instant` stands still while the computer sleeps; the uptime does not.
+                let now = match (start_uptime, uptime()) {
+                    (Some(a), Some(b)) => start + b.saturating_sub(a),
+                    _ => Instant::now(),
+                };
+                actor.handle(cmd, now);
             }
         })
         .expect("failed to spawn hid-actor thread");
+}
+
+/// Time since boot, including time spent asleep.
+fn uptime() -> Option<Duration> {
+    let text = std::fs::read_to_string("/proc/uptime").ok()?;
+    let secs = text.split_whitespace().next()?.parse().ok()?;
+    Duration::try_from_secs_f64(secs).ok()
 }
 
 /// The wireless link as seen through battery reads. Settings are only written in `Stable`.
@@ -163,6 +180,7 @@ struct Actor {
     link: Link,
     /// Time of the command being handled.
     now: Instant,
+    last_tick: Instant,
     next_check: Instant,
     /// Failed checks since the link was last up.
     misses: u32,
@@ -199,6 +217,7 @@ impl Actor {
             config,
             link: Link::Down,
             now,
+            last_tick: now,
             next_check: now,
             misses: 0,
             restore_at: None,
@@ -300,6 +319,16 @@ impl Actor {
     }
 
     fn tick(&mut self) {
+        let last_tick = std::mem::replace(&mut self.last_tick, self.now);
+        if self.now - last_tick >= POWER_OFF_MIN && self.link != Link::Down {
+            // Whatever the headset did in the meantime went unseen.
+            info!("the computer was asleep, checking the link again");
+            self.link = Link::Down;
+            self.restore_at = None;
+            self.misses = 0;
+            self.down_since = Some(last_tick);
+            self.next_check = self.now;
+        }
         if self.dev.is_none() {
             self.try_open();
         }
@@ -582,6 +611,10 @@ impl Actor {
         self.refresh_due = false;
         if !self.config_tx.borrow().eq_refresh {
             info!("EQ refresh at power-on is turned off");
+            return;
+        }
+        if let Some(Ok(device::PID_V2_HS)) = self.dev.as_ref().map(|d| d.product_id()) {
+            info!("no EQ refresh: only the V3 Pro is known to need it");
             return;
         }
         let preset = self.config.eq_preset;

@@ -37,6 +37,7 @@ const WRITES: [u8; 6] = [
 ];
 
 struct Sim {
+    product_id: u16,
     plugged: bool,
     linked: bool,
     /// What an unlinked dongle does with a battery query: answer 0xff or stay silent.
@@ -192,6 +193,10 @@ impl HidIo for SimIo {
             r.len()
         }))
     }
+
+    fn product_id(&self) -> HidResult<u16> {
+        Ok(self.0.borrow().product_id)
+    }
 }
 
 struct Bench {
@@ -205,6 +210,7 @@ struct Bench {
 impl Bench {
     fn new(config: Config) -> Self {
         let sim = Rc::new(RefCell::new(Sim {
+            product_id: 0x0577,
             plugged: true,
             linked: true,
             reports_unlinked: false,
@@ -730,4 +736,39 @@ fn a_change_the_headset_did_not_keep_is_sent_again() {
     b.sim().ignore_writes = false;
     b.ticks(1);
     assert_eq!(b.sim().sidetone, 9);
+}
+
+#[test]
+fn waking_up_counts_as_a_power_on() {
+    // The headset may have been off and on again meanwhile; or is still off.
+    for linked in [true, false] {
+        let mut b = Bench::stable(config());
+        b.take_eq_history();
+        b.sim().linked = linked;
+        b.now += Duration::from_secs(8 * 3600);
+        b.ticks(1);
+        assert_eq!(b.connected(), linked);
+        assert_eq!(b.take_writes(), [], "wrote before the link settled");
+        b.ticks(3);
+        b.sim().linked = true;
+        b.sim().reply(0x2a, &[1]);
+        b.ticks(4);
+        assert_eq!(b.take_eq_history(), [2, 0, 2]);
+        b.ticks(20);
+        assert_eq!(b.take_eq_history(), [], "only once");
+    }
+}
+
+#[test]
+fn no_eq_refresh_on_a_v2_hs() {
+    let mut b = Bench::new(Config::default());
+    b.sim().product_id = device::PID_V2_HS;
+    b.ticks(10);
+    assert_eq!(b.actor.link, Link::Stable);
+    assert_eq!(b.take_eq_history(), []);
+}
+
+#[test]
+fn uptime_is_readable() {
+    assert!(uptime().is_some_and(|t| t > Duration::ZERO));
 }
