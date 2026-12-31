@@ -606,7 +606,8 @@ component RoutingTab inherits ScrollView {
 
 component AdvancedTab inherits ScrollView {
     in property <bool>                    sinks-active;
-    in property <string>                  daemon-status;  // "active", "inactive", "failed", ...
+    in property <string>                  daemon-status;  // "active", "inactive", "not installed", ...
+    in property <string>                  daemon-error;   // why the last action failed, or ""
     in property <[LogLine]>               log-lines;
     in-out property <bool>                pipewire-enabled;
     in property <string>                  app-version;
@@ -670,7 +671,7 @@ component AdvancedTab inherits ScrollView {
                 Text {
                     text: daemon-status;
                     color: daemon-status == "active" ? #4caf50
-                         : daemon-status == "failed"  ? #f44336
+                         : daemon-status == "failed" || daemon-status == "not installed" ? #f44336
                          : #888888;
                 }
             }
@@ -691,6 +692,11 @@ component AdvancedTab inherits ScrollView {
                     text: "Restart";
                     clicked => { restart-daemon(); }
                 }
+            }
+            if daemon-error != "": Text {
+                text: daemon-error;
+                color: #f44336;
+                wrap: word-wrap;
             }
         }
     }
@@ -783,6 +789,7 @@ export component MainWindow inherits Window {
     in property <[RouteRule]>   rules;
     in property <bool>        sinks-active;
     in property <string>      daemon-status;
+    in property <string>      daemon-error;
     in property <[LogLine]>   log-lines;
     in-out property <bool>    pipewire-enabled;
     in property <string>      app-version;
@@ -901,6 +908,7 @@ export component MainWindow inherits Window {
         if active-tab == 4: AdvancedTab {
             sinks-active:     sinks-active;
             daemon-status:    daemon-status;
+            daemon-error:     daemon-error;
             log-lines:        log-lines;
             pipewire-enabled <=> pipewire-enabled;
             app-version:      app-version;

@@ -1,72 +1,21 @@
+mod activate;
 mod audio_setup;
 mod autostart;
 mod pipewire;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::Result;
-use blackshark_client::HeadsetProxy;
+use blackshark_client::{launch, service, HeadsetProxy};
 use slint::{ComponentHandle, ModelRc, VecModel};
-use zbus::{fdo::RequestNameFlags, Connection};
+use zbus::Connection;
 
 /// Sliders emit every intermediate value while dragging; only send once they settle.
 const SLIDER_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(150);
 
 slint::include_modules!();
-
-const GUI_NAME: &str = "net.blackshark1.Gui";
-const GUI_PATH: &str = "/net/blackshark1/Gui";
-
-/// Lets a second blackshark-gui bring this one to the front instead of opening again, and
-/// the tray close it.
-struct GuiInterface {
-    window: slint::Weak<MainWindow>,
-}
-
-#[zbus::interface(name = "net.blackshark1.Gui")]
-impl GuiInterface {
-    fn show(&self) {
-        let w = self.window.clone();
-        slint::invoke_from_event_loop(move || {
-            if let Some(win) = w.upgrade() {
-                // Wayland has no way to raise a window; mapping it again puts it on top.
-                let _ = win.hide();
-                let _ = win.show();
-                win.window().set_minimized(false);
-            }
-        })
-        .ok();
-    }
-
-    /// Close as if the window was closed, so the PipeWire sinks are removed.
-    fn quit(&self) {
-        eprintln!("blackshark-gui: closing, the tray was quit");
-        let _ = slint::quit_event_loop();
-    }
-}
-
-/// Claim the GUI's bus name. Returns false if another instance is running; it is shown.
-async fn claim_single_instance(conn: &Connection, window: &MainWindow) -> Result<bool> {
-    let window = window.as_weak();
-    conn.object_server()
-        .at(GUI_PATH, GuiInterface { window })
-        .await?;
-    match conn
-        .request_name_with_flags(GUI_NAME, RequestNameFlags::DO_NOT_QUEUE)
-        .await
-    {
-        Ok(_) => Ok(true),
-        Err(zbus::Error::NameTaken) => {
-            eprintln!("blackshark-gui: already running, showing that window");
-            conn.call_method(Some(GUI_NAME), GUI_PATH, Some(GUI_NAME), "Show", &())
-                .await?;
-            Ok(false)
-        }
-        Err(e) => Err(e.into()),
-    }
-}
 
 async fn fetch_streams() -> Vec<SinkInputRow> {
     pipewire::list_sink_inputs()
@@ -104,25 +53,38 @@ async fn refresh_routing(
     .ok();
 }
 
-async fn systemctl(args: &[&str]) {
-    let _ = tokio::process::Command::new("systemctl")
-        .arg("--user")
-        .args(args)
-        .status()
-        .await;
+/// Run a daemon action from the Advanced tab, then show the new status and any error.
+async fn control_daemon(action: &str, window_weak: slint::Weak<MainWindow>) {
+    let error = service::control(action).await.err().unwrap_or_default();
+    let status = service::status().await;
+    window_weak
+        .upgrade_in_event_loop(move |win| {
+            win.set_daemon_status(status.into());
+            win.set_daemon_error(error.into());
+        })
+        .ok();
 }
 
-async fn daemon_status() -> String {
-    let out = tokio::process::Command::new("systemctl")
-        .args(["--user", "is-active", "blacksharkd"])
-        .output()
-        .await;
-    match out {
-        Ok(o) => String::from_utf8(o.stdout)
-            .unwrap_or_default()
-            .trim()
-            .to_owned(),
-        Err(_) => "unknown".to_owned(),
+/// D-Bus object that lets a second launch bring this window up instead, and the tray close it.
+struct GuiService {
+    /// Empty until the window is created; it then opens in front anyway.
+    window: Arc<OnceLock<slint::Weak<MainWindow>>>,
+}
+
+#[zbus::interface(name = "net.blackshark1.Gui")]
+impl GuiService {
+    fn show(&self, activation_token: String) {
+        if let Some(window) = self.window.get() {
+            window
+                .upgrade_in_event_loop(move |win| activate::bring_to_front(&win, &activation_token))
+                .ok();
+        }
+    }
+
+    /// Close as if the window was closed, so the PipeWire sinks are removed.
+    fn quit(&self) {
+        eprintln!("blackshark-gui: closing, the tray was quit");
+        let _ = slint::quit_event_loop();
     }
 }
 
@@ -189,10 +151,39 @@ async fn setup_sinks(mix: u8) -> Vec<u32> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let conn = Connection::session().await?;
-    let window = MainWindow::new()?;
-    if !claim_single_instance(&conn, &window).await? {
+    let activation_token = std::env::var(launch::ACTIVATION_TOKEN_VAR).unwrap_or_default();
+    // Don't pass the used token on to the programs we start.
+    std::env::remove_var(launch::ACTIVATION_TOKEN_VAR);
+
+    // The object must be there before the name is, or a second launch could miss it.
+    let shown_window = Arc::new(OnceLock::new());
+    let gui_service = GuiService {
+        window: shown_window.clone(),
+    };
+    conn.object_server()
+        .at("/net/blackshark1/Gui", gui_service)
+        .await?;
+    if !launch::claim_name(&conn, launch::GUI_NAME).await? {
+        println!("blackshark-gui is already running; showing its window");
+        launch::GuiProxy::new(&conn)
+            .await?
+            .show(&activation_token)
+            .await?;
         return Ok(());
     }
+
+    let window = MainWindow::new()?;
+    // Matches blackshark-gui.desktop, so the desktop shows the right name and icon.
+    slint::set_xdg_app_id(launch::GUI_BIN)?;
+    let _ = shown_window.set(window.as_weak());
+
+    // The tray exits by itself if one is already running.
+    tokio::spawn(async {
+        if let Err(e) = launch::start(launch::TRAY_BIN, None).await {
+            eprintln!("blackshark-gui: {e}");
+        }
+    });
+
     window.set_app_version(env!("CARGO_PKG_VERSION").into());
 
     // PipeWire state owned by the GUI process.
@@ -223,7 +214,7 @@ async fn main() -> Result<()> {
     window.set_rules(ModelRc::new(VecModel::from(Vec::<RouteRule>::new())));
 
     // Initial daemon status.
-    window.set_daemon_status(daemon_status().await.into());
+    window.set_daemon_status(service::status().await.into());
 
     // Poll daemon status every 5s so the Advanced tab stays current.
     {
@@ -232,10 +223,13 @@ async fn main() -> Result<()> {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
             loop {
                 interval.tick().await;
-                let status = daemon_status().await;
+                let status = service::status().await;
                 let w = window_weak.clone();
                 slint::invoke_from_event_loop(move || {
                     if let Some(win) = w.upgrade() {
+                        if status == "active" {
+                            win.set_daemon_error("".into());
+                        }
                         win.set_daemon_status(status.into());
                     }
                 })
@@ -652,54 +646,21 @@ async fn main() -> Result<()> {
     {
         let window_weak = window.as_weak();
         window.on_start_daemon(move || {
-            let window_weak = window_weak.clone();
-            tokio::spawn(async move {
-                systemctl(&["start", "blacksharkd"]).await;
-                let status = daemon_status().await;
-                let w = window_weak.clone();
-                slint::invoke_from_event_loop(move || {
-                    if let Some(win) = w.upgrade() {
-                        win.set_daemon_status(status.into());
-                    }
-                })
-                .ok();
-            });
+            tokio::spawn(control_daemon("start", window_weak.clone()));
         });
     }
 
     {
         let window_weak = window.as_weak();
         window.on_stop_daemon(move || {
-            let window_weak = window_weak.clone();
-            tokio::spawn(async move {
-                systemctl(&["stop", "blacksharkd"]).await;
-                let status = daemon_status().await;
-                let w = window_weak.clone();
-                slint::invoke_from_event_loop(move || {
-                    if let Some(win) = w.upgrade() {
-                        win.set_daemon_status(status.into());
-                    }
-                })
-                .ok();
-            });
+            tokio::spawn(control_daemon("stop", window_weak.clone()));
         });
     }
 
     {
         let window_weak = window.as_weak();
         window.on_restart_daemon(move || {
-            let window_weak = window_weak.clone();
-            tokio::spawn(async move {
-                systemctl(&["restart", "blacksharkd"]).await;
-                let status = daemon_status().await;
-                let w = window_weak.clone();
-                slint::invoke_from_event_loop(move || {
-                    if let Some(win) = w.upgrade() {
-                        win.set_daemon_status(status.into());
-                    }
-                })
-                .ok();
-            });
+            tokio::spawn(control_daemon("restart", window_weak.clone()));
         });
     }
 
@@ -808,7 +769,8 @@ async fn main() -> Result<()> {
         });
     }
 
-    // Not `run()`, which would also end when `GuiInterface::show` hides the window.
+    // `bring_to_front` may briefly hide the window, which must not end the app, so quit
+    // only when the user closes it.
     window.window().on_close_requested(|| {
         let _ = slint::quit_event_loop();
         slint::CloseRequestResponse::HideWindow

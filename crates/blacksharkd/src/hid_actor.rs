@@ -810,13 +810,24 @@ fn log_dongle_probe(dev: &dyn HidIo, attempt: u32) {
         ),
         Err(e) if is_link_down(&e) => {
             if let Some(id) = dongle_missing_usb_quirk() {
-                warn!(
-                    attempt,
-                    "dongle itself is not responding; {id} was enumerated without the USB \
-                     config-descriptor quirk it needs: update your kernel, or add \
-                     usbcore.quirks={id}:r to the kernel command line and replug the dongle \
-                     (see Troubleshooting in the README)"
-                )
+                if usbcore_quirks_set(id) {
+                    warn!(
+                        attempt,
+                        "dongle itself is not responding; usbcore.quirks={id}:r is set but not \
+                         in effect. Kernels with this fix built in treat the setting as a toggle, \
+                         so there it turns the fix off: remove it and replug the dongle. \
+                         On an older kernel, replug the dongle or update the kernel \
+                         (see Troubleshooting in the README)"
+                    )
+                } else {
+                    warn!(
+                        attempt,
+                        "dongle itself is not responding; {id} was enumerated without the USB \
+                         config-descriptor quirk it needs: update your kernel, or set \
+                         usbcore.quirks={id}:r until your kernel has it built in, and replug \
+                         the dongle (see Troubleshooting in the README)"
+                    )
+                }
             } else {
                 warn!(
                     attempt,
@@ -881,6 +892,28 @@ impl std::fmt::Display for NoHeadsetLinked {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "dongle reports no headset linked (battery=0xff)")
     }
+}
+
+/// Whether the user set the quirk for `id` ("1532:0577") through `usbcore.quirks`.
+///
+/// The kernel XORs that setting with its built-in table, so if it is set and the device
+/// still lacks the quirk, the setting is most likely what turned the built-in one off.
+fn usbcore_quirks_set(id: &str) -> bool {
+    std::fs::read_to_string("/sys/module/usbcore/parameters/quirks")
+        .is_ok_and(|param| lists_config_req_quirk(&param, id))
+}
+
+/// Whether a `usbcore.quirks` value (`vid:pid:letters,...`) has the letter `r` for `id`.
+fn lists_config_req_quirk(param: &str, id: &str) -> bool {
+    let hex = |s: &str| u16::from_str_radix(s.trim(), 16).ok();
+    let Some((vid, pid)) = id.split_once(':') else {
+        return false;
+    };
+    param.split(',').any(|entry| {
+        let mut fields = entry.trim().splitn(3, ':');
+        let mut next = || fields.next().unwrap_or_default();
+        hex(next()) == hex(vid) && hex(next()) == hex(pid) && next().contains('r')
+    })
 }
 
 /// True when the hidraw handle itself failed (dongle unplugged) and must be reopened.
@@ -1069,7 +1102,7 @@ mod sim_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::lacks_config_req_quirk;
+    use super::{lacks_config_req_quirk, lists_config_req_quirk};
 
     #[test]
     fn detects_missing_config_req_quirk() {
@@ -1078,5 +1111,16 @@ mod tests {
         assert!(!lacks_config_req_quirk("0x80000\n"));
         assert!(!lacks_config_req_quirk("0x80400\n"));
         assert!(!lacks_config_req_quirk(""));
+    }
+
+    #[test]
+    fn finds_quirk_in_usbcore_setting() {
+        let id = "1532:0577";
+        assert!(lists_config_req_quirk("1532:0577:r\n", id));
+        assert!(lists_config_req_quirk("046d:c08b:k,1532:577:gr\n", id));
+        assert!(!lists_config_req_quirk("1532:0a55:r", id));
+        assert!(!lists_config_req_quirk("1532:0577:k", id));
+        assert!(!lists_config_req_quirk("(null)\n", id));
+        assert!(!lists_config_req_quirk("", id));
     }
 }
