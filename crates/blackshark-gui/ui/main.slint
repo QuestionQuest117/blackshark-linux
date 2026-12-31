@@ -162,7 +162,7 @@ component PipewireRoutingBox inherits GroupBox {
             }
         }
         if expanded: Text {
-            text: "Creates virtual game and chat sinks and routes app audio between them, with a mix slider, while this app is open. The headset's own Game and Chat outputs mostly replace it: they work without this app, and with the balance wheel on the headset. Use this only if your system can't show both. May cause audio issues — disable if things go wrong.";
+            text: "Creates virtual game and chat sinks while this app is open, and adds a Routing tab with a mix slider and per-app routing. The headset's own Game and Chat outputs mostly replace it: they work without this app, and with the balance wheel on the headset. Use this only if your system can't show both. May cause audio issues — disable if things go wrong.";
             color: Palette.foreground;
             font-size: 11px;
             wrap: word-wrap;
@@ -480,23 +480,6 @@ component RoutingTab inherits ScrollView {
     padding: 24px;
     spacing: 16px;
     alignment: start;
-
-    if !pipewire-enabled: VerticalBox {
-        spacing: 8px;
-        Text {
-            text: "PipeWire routing is disabled.";
-            color: Palette.foreground;
-            font-size: 14px;
-            horizontal-alignment: center;
-        }
-        Text {
-            text: "Enable it in the Advanced tab to use game/chat mix and per-app routing.";
-            color: Palette.foreground;
-            font-size: 12px;
-            horizontal-alignment: center;
-            wrap: word-wrap;
-        }
-    }
 
     // Game / Chat mix
     if pipewire-enabled && connected: GroupBox {
@@ -860,7 +843,7 @@ export component MainWindow inherits Window {
                 TabButton { label: "Device";     active: active-tab == 0; clicked => { active-tab = 0; } }
                 TabButton { label: "Audio";      active: active-tab == 1; clicked => { active-tab = 1; } }
                 TabButton { label: "Mic";        active: active-tab == 2; clicked => { active-tab = 2; } }
-                TabButton { label: "Routing";    active: active-tab == 3; clicked => { active-tab = 3; } }
+                if pipewire-enabled: TabButton { label: "Routing";    active: active-tab == 3; clicked => { active-tab = 3; } }
                 TabButton { label: "Advanced";   active: active-tab == 4; clicked => { active-tab = 4; } }
 
                 Rectangle { vertical-stretch: 1; }
